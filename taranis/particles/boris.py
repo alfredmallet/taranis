@@ -59,19 +59,19 @@ def boris_kick_corr(v, E, B, qm, dt):
     #(t_corr = tan(qm*B*dt/2)*bhat, s_corr = 2t_corr/(1+|t_corr|^2)),
     #half electric kick
     h = 0.5 * qm * dt
-    vmx = v[0] + h * E[0]
-    vmy = v[1] + h * E[1]
-    vmz = v[2] + h * E[2]
+    #vmx = v[0] + h * E[0]
+    #vmy = v[1] + h * E[1]
+    #vmz = v[2] + h * E[2]
     #corrected rotation about B
     Bmag = jnp.sqrt(B[0]*B[0] + B[1]*B[1] + B[2]*B[2])
     #exact angle, computationally slow
-    #t_corr = jnp.tan(h*Bmag)
+    t_corr = jnp.tan(h*Bmag)
     #Faster: use Taylor expansion for tan(x) = x + x^3/3 + 2*x^5/15 + O(x^7))
-    # ~= x*(1 + x^2/3*(1 + 2*x^2/5)) should reduce gyrophase error to
-    #O(Omega*dt)^7
+    # ~= x*(1 + x^2/3*(1 + 2*x^2/5)) should reduce gyrophase error to O(Omega*dt)^7
     arg = h*Bmag
     argsq = arg*arg
-    t_corr = arg*(1.0 - argsq/3.0*(1.0 + 0.4*argsq))
+    t_corr = arg*(1.0 + argsq/3.0*(1.0 + 0.4*argsq))
+    hprp = t_corr/Bmag
     bhatx = B[0]/Bmag
     bhaty = B[1]/Bmag
     bhatz = B[2]/Bmag
@@ -83,6 +83,13 @@ def boris_kick_corr(v, E, B, qm, dt):
     s_corrx = s_corr * t_corrx
     s_corry = s_corr * t_corry
     s_corrz = s_corr * t_corrz
+    #corrected E from Johnston's thesis
+    Eprlx = E[0]*bhatx
+    Eprly = E[1]*bhaty
+    Eprlz = E[2]*bhatz
+    vmx = v[0] + h * Eprlx + hprp * (E[0] - Eprlx)
+    vmy = v[1] + h * Eprly + hprp * (E[1] - Eprly)
+    vmz = v[2] + h * Eprlz + hprp * (E[2] - Eprlz)
     # v' = v- + v- x t_corr
     px = vmx + (vmy * t_corrz - vmz * t_corry)
     py = vmy + (vmz * t_corrx - vmx * t_corrz)
