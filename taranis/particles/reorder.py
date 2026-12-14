@@ -56,7 +56,7 @@ def reorder_particle_state_3d(particle_state, ens, params):
     bounds_max = jnp.zeros((3,)).at(0).set(params.Lx)
     bounds_max = bounds_max.at(1).set(params.Ly)
     bounds_max = bounds_max.at(2).set(params.Lz)
-    sorted_x, sorted_v, sorted_w = [], [], []
+    sorted_x, sorted_v, sorted_w, sorted_rid = [], [], [], []
     for i in range(particle_state.x.shape[0]):
         if i in ens:
             codes = compute_morton_codes_3d_32(particle_state.x[i,:,:],
@@ -66,13 +66,15 @@ def reorder_particle_state_3d(particle_state, ens, params):
             sorted_x.append(particle_state.x[i,sort_idx,:])
             sorted_v.append(particle_state.v[i,sort_idx,:])
             sorted_w.append(particle_state.w[i,sort_idx,:])
+            sorted_rid.append(particle_stat.rid[i,sort_idx,:])
         else:
             sorted_x.append(particle_state.x[i,:,:])
             sorted_v.append(particle_state.v[i,:,:])
             sorted_w.append(particle_state.w[i,:,:])
+            sorted_rid.append(particle_state.rid[i,:,:])
     #particle_state._replace(x=jnp.stack(sorted_x))
     #particle_state._replace(v=jnp.stack(sorted_v))
     #particle_state._replace(w=jnp.stack(sorted_w))
     return ParticleState(x=jnp.stack(sorted_x), v=jnp.stack(sorted_v),
-                         w=jnp.stack(sorted_w))
+                         w=jnp.stack(sorted_w), rid=jnp.stack(sorted_rid))
 

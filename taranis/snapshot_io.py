@@ -262,7 +262,7 @@ def load_snapshot(isnap,snap_path,params):
         g_end = min(z_end_l, z_end_s)
 
         if g_start < g_end:
-            # overlap exists: read that rank's file (its own dir in a per-rank tree). 
+            # overlap exists: read that rank's file (its own dir in a per-rank tree).
             # the subdir choice follows the layout, not p_save>1
             path_s = os.path.join(snap_path, str(rank_s)) if layout == "per_rank" else snap_path
             state_s = _restore_or_advise(path_s, isnap, state_like_s)
@@ -454,7 +454,7 @@ def load_slice(isnap,iz,nzslice,snap_path,item='fields'):
             'driver': 'file', 'path': db_path,
             }
         },
-        'path': item,       
+        'path': item,
     }
     f = ts.open(spec).result()
     return f[:, iz:iz+nzslice].read().result()

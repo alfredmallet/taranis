@@ -22,6 +22,7 @@ class ParticleState(NamedTuple):
     v: jnp.ndarray   # (n_ens, n, 3) float64
     w: jnp.ndarray   # (n_ens, n, NWORK) float64, cumulative work per unit mass since init,
                      # split by WORK_PIECES; a piece off in the mask stays exactly 0
+    rid: jnp.ndarray # (n_ens, n, 2) int64, rank and rank-unique ID
 
 
 # per-ensemble scan-ys diagnostics, in the order `moments` stacks them
@@ -244,6 +245,8 @@ def push_ensembles(pstate, state, kgrid, params, dt):
                          resistive=any(e["mask"]["ez_resistive"] for e in ensembles),
                          forcing=any(e["mask"]["ez_forcing"] for e in ensembles))
     xs, vs, ws, bs = [], [], [], []
+    ens_to_reorder = []
+
     for e, ens in enumerate(ensembles):
         F, ez_on = assemble_stacked(pf, ens["mask"], B0=ens["B0"])
         x, v, dw, b = boris.push_tracked(pstate.x[e], pstate.v[e], F, len(ez_on),
@@ -258,5 +261,6 @@ def push_ensembles(pstate, state, kgrid, params, dt):
         vs.append(v)
         ws.append(pstate.w[e] + jnp.stack(cols, axis=1))
         bs.append(b)
-    pstate = ParticleState(x=jnp.stack(xs), v=jnp.stack(vs), w=jnp.stack(ws))
+    pstate = ParticleState(x=jnp.stack(xs), v=jnp.stack(vs), w=jnp.stack(ws),
+                           rid=pstate.rid)
     return pstate, moments(pstate, jnp.stack(bs))
