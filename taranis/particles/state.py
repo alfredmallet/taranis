@@ -24,7 +24,7 @@ class ParticleState(NamedTuple):
     w: jnp.ndarray   # (n_ens, n, NWORK) float64, cumulative work per unit mass since init,
                      # split by WORK_PIECES; a piece off in the mask stays exactly 0
     rid: jnp.ndarray # (n_ens, n, 2) int64, rank and rank-unique ID
-    last: jnp.ndarray # (n_ens) int64, last push step int(state.t/dt_reorder)
+    last: jnp.ndarray # (n_ens,) int64, last push step int(state.t/dt_reorder)
 
 
 # per-ensemble scan-ys diagnostics, in the order `moments` stacks them
@@ -259,10 +259,17 @@ def push_ensembles(pstate, state, kgrid, params, dt):
     pf = particle_fields(state, kgrid, params,
                          resistive=any(e["mask"]["ez_resistive"] for e in ensembles),
                          forcing=any(e["mask"]["ez_forcing"] for e in ensembles))
-    xs, vs, ws, bs, lasts = [], [], [], [], []
+    xs, vs, ws, bs, currents = [], [], [], [], []
+    if params.spatial_dimensions == 3:
+        Lz = params.Lz
+    else:
+        Lz = max(params.dx, params.dy)
     for e, ens in enumerate(ensembles):
-        lasts.append(state.t/ens["dt_reorder"].astype(jnp.int64))
-        pstate = Morton_Z_order_particle_state_3d(pstate, ens, params, lasts[e])
+        currents.append((state.t/ens["dt_reorder"]).astype(jnp.int64))
+        pstate = jax.lax.cond(currents[e] > pstate.last[e],
+                            Morton_Z_order_particle_state_3d,
+                            lambda pstate, e, Lx, Ly, Lz: pstate,
+                            pstate, e, params.Lx, params.Ly, Lz)
         F, ez_on = assemble_stacked(pf, ens["mask"], B0=ens["B0"])
         x, v, dw, b = boris.push_tracked(pstate.x[e], pstate.v[e], F, len(ez_on),
                                          ens["qm"], dt, params, substeps=cfg["substeps"],
@@ -277,5 +284,5 @@ def push_ensembles(pstate, state, kgrid, params, dt):
         ws.append(pstate.w[e] + jnp.stack(cols, axis=1))
         bs.append(b)
     pstate = ParticleState(x=jnp.stack(xs), v=jnp.stack(vs), w=jnp.stack(ws),
-                           rid=pstate.rid, last=jnp.stack(lasts))
+                           rid=pstate.rid, last=jnp.stack(currents))
     return pstate, moments(pstate, jnp.stack(bs))
