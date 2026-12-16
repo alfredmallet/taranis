@@ -6,7 +6,7 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 
-from .state import ParticleState
+#from .state import ParticleState
 
 @jax.jit
 def _expand_bits_10(x):
@@ -20,7 +20,7 @@ def _expand_bits_10(x):
 
 
 @jax.jit
-def compute_morton_codes_3d_32(x, bounds_min, bounds_max):
+def _compute_morton_codes_3d_32(x, bounds_min, bounds_max):
   """Computes 3D Morton (Z-order) keys for particle positions using 32-bit
   intigers.
 
@@ -47,34 +47,40 @@ def compute_morton_codes_3d_32(x, bounds_min, bounds_max):
   return (zz << 2) | (yy << 1) | xx
 
 
-def reorder_particle_state_3d(particle_state, ens, params):
+def Morton_Z_order_particle_state_3d(particle_state, ens, params, current):
+    #reorder ensemble ens by Morton Z-order if current > last
     #particle_state is an instance of particle_state
-    #ens is a list of ensembles indices to reorder -- you may not want to
-    #reorder all ensembles at the same time
+    #ens is the ensemble index to reorder
     #params is an instance of Parameters
-    bonds_min = jnp.zeros((3,))
-    bounds_max = jnp.zeros((3,)).at(0).set(params.Lx)
-    bounds_max = bounds_max.at(1).set(params.Ly)
-    bounds_max = bounds_max.at(2).set(params.Lz)
-    sorted_x, sorted_v, sorted_w, sorted_rid = [], [], [], []
-    for i in range(particle_state.x.shape[0]):
-        if i in ens:
-            codes = compute_morton_codes_3d_32(particle_state.x[i,:,:],
-                                               bounds_min, bounds_max)
-            # jnp.argsort compiles to a fast GPU radix sort (XLA Sort) for integer keys
-            sort_idxs = jnp.argsort(codes)
-            sorted_x.append(particle_state.x[i,sort_idx,:])
-            sorted_v.append(particle_state.v[i,sort_idx,:])
-            sorted_w.append(particle_state.w[i,sort_idx,:])
-            sorted_rid.append(particle_stat.rid[i,sort_idx,:])
-        else:
-            sorted_x.append(particle_state.x[i,:,:])
-            sorted_v.append(particle_state.v[i,:,:])
-            sorted_w.append(particle_state.w[i,:,:])
-            sorted_rid.append(particle_state.rid[i,:,:])
-    #particle_state._replace(x=jnp.stack(sorted_x))
-    #particle_state._replace(v=jnp.stack(sorted_v))
-    #particle_state._replace(w=jnp.stack(sorted_w))
-    return ParticleState(x=jnp.stack(sorted_x), v=jnp.stack(sorted_v),
-                         w=jnp.stack(sorted_w), rid=jnp.stack(sorted_rid))
+    #current is the present int(state.t/params.particles["dt_reorder"][ens])
+    last = particle_state.lasts[ens]
+    if current > last:
+        bonds_min = jnp.zeros((3,))
+        bounds_max = jnp.zeros((3,)).at(0).set(params.Lx)
+        bounds_max = bounds_max.at(1).set(params.Ly)
+        bounds_max = bounds_max.at(2).set(params.Lz)
+        sorted_x, sorted_v, sorted_w, sorted_rid = [], [], [], []
+        codes = _compute_morton_codes_3d_32(particle_state.x[ens,:,:],
+                                           bounds_min, bounds_max)
+        # jnp.argsort compiles to a fast GPU radix sort (XLA Sort) for integer keys
+        sort_idxs = jnp.argsort(codes)
+        particle_state._replace(x=particle_state.x.at([ens,:,:]).set(particle_state.x[ens,sort_idx,:]))
+        particle_state._replace(v=particle_state.v.at([ens,:,:]).set(particle_state.v[ens,sort_idx,:]))
+        particle_state._replace(w=particle_state.w.at([ens,:,:]).set(particle_state.w[ens,sort_idx,:]))
+        particle_state._replace(rid=particle_state.rid.at([ens,:,:]).set(particle_state.rid[ens,sort_idx,:]))
+    return particle_state #ParticleState(x=jnp.stack(sorted_x), v=jnp.stack(sorted_v),
+                         #w=jnp.stack(sorted_w), rid=jnp.stack(sorted_rid))
 
+def rid_order_particle_state(particle_state):
+    #reorder every ensemble in particle state by id TODO: also sort by rank
+    #for multi-GPU push
+    #Necessary for snapshots and IO
+    xs, vx, ws, rids = [], [], [], []
+    for e in particle_state.x.shape[0]:
+        sort_idxs = jnp.argsort(particle_state.rid[e,:,1])
+        xs.append(particle_state.x[e,sort_idxs,:])
+        vs.append(particle_state.v[e,sort_idxs,:])
+        ws.append(particle_state.w[e,sort_idxs,:])
+        rids.append(particle_state.rid[e,sort_idxs,:])
+    return particle_state._replace(x=jnp.stack(xs), v=jnp.stack(vs),
+                                   w=jnp.stack(ws), rid=jnp.stack(rids))
