@@ -9,6 +9,7 @@ import tempfile
 from typing import NamedTuple, Any
 from .types import SimulationState
 from . import _precision
+from .particles.reorder import rid_order_particle_state
 
 class _LegacyCkptState(NamedTuple):
     # pre-forcing_scale checkpoint tree, used only by old_snapshot_repair to read
@@ -146,6 +147,8 @@ def save_snapshot(isnap,state,mngr,params=None,pstate=None):
                          "state._replace(forcing_scale=jnp.zeros((params.n_ou,))).")
     if pstate is None:
         return mngr.save(isnap,args=ocp.args.StandardSave(state))
+    # reorder particles by id TODO:reorder by rank for multi-GPU
+    pstate = rid_order_particle_state(pstate)
     # composite write: the state keeps the _ITEM subdir it has without particles
     return mngr.save(isnap,args=ocp.args.Composite(**{_ITEM: ocp.args.StandardSave(state),
                                                       PARTICLES_ITEM: ocp.args.StandardSave(pstate)}))
