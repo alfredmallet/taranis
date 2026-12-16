@@ -75,8 +75,8 @@ def rid_order_particle_state(particle_state):
     #reorder every ensemble in particle state by id TODO: also sort by rank
     #for multi-GPU push
     #Necessary for snapshots and IO
-    xs, vx, ws, rids = [], [], [], []
-    for e in particle_state.x.shape[0]:
+    xs, vs, ws, rids = [], [], [], []
+    for e in range(particle_state.x.shape[0]):
         sort_idxs = jnp.argsort(particle_state.rid[e,:,1])
         xs.append(particle_state.x[e,sort_idxs,:])
         vs.append(particle_state.v[e,sort_idxs,:])

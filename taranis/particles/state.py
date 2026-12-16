@@ -141,6 +141,8 @@ def _normalize_ensemble(ens, i, b0_default):
     project = _bool(ens.get("epar_project", False), f"{where}['epar_project']")
     if "dt_reorder" not in ens:
         dt_reorder = jnp.inf
+    else:
+        dt_reorder = ens["dt_reorder"]
     if project and mask != EPAR_PROJECT_MASK:
         raise ValueError(
             f"{where} sets 'epar_project' with mask {mask}; the projection is defined only "
