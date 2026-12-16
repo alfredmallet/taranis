@@ -64,10 +64,10 @@ def Morton_Z_order_particle_state_3d(particle_state, ens, params, current):
                                            bounds_min, bounds_max)
         # jnp.argsort compiles to a fast GPU radix sort (XLA Sort) for integer keys
         sort_idxs = jnp.argsort(codes)
-        particle_state._replace(x=particle_state.x.at([ens,:,:]).set(particle_state.x[ens,sort_idx,:]))
-        particle_state._replace(v=particle_state.v.at([ens,:,:]).set(particle_state.v[ens,sort_idx,:]))
-        particle_state._replace(w=particle_state.w.at([ens,:,:]).set(particle_state.w[ens,sort_idx,:]))
-        particle_state._replace(rid=particle_state.rid.at([ens,:,:]).set(particle_state.rid[ens,sort_idx,:]))
+        particle_state._replace(x=particle_state.x.at[ens,:,:].set(particle_state.x[ens,sort_idx,:]))
+        particle_state._replace(v=particle_state.v.at[ens,:,:].set(particle_state.v[ens,sort_idx,:]))
+        particle_state._replace(w=particle_state.w.at[ens,:,:].set(particle_state.w[ens,sort_idx,:]))
+        particle_state._replace(rid=particle_state.rid.at[ens,:,:].set(particle_state.rid[ens,sort_idx,:]))
     return particle_state #ParticleState(x=jnp.stack(sorted_x), v=jnp.stack(sorted_v),
                          #w=jnp.stack(sorted_w), rid=jnp.stack(sorted_rid))
 

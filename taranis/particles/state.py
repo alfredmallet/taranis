@@ -257,7 +257,7 @@ def push_ensembles(pstate, state, kgrid, params, dt):
                          forcing=any(e["mask"]["ez_forcing"] for e in ensembles))
     xs, vs, ws, bs, lasts = [], [], [], [], []
     for e, ens in enumerate(ensembles):
-        lasts.append(state.t/ens["dt_reorder"]).astype(jnp.int64))
+        lasts.append(state.t/ens["dt_reorder"].astype(jnp.int64))
         pstate = Morton_Z_order_particle_state_3d(pstate, ens, params, lasts[e])
         F, ez_on = assemble_stacked(pf, ens["mask"], B0=ens["B0"])
         x, v, dw, b = boris.push_tracked(pstate.x[e], pstate.v[e], F, len(ez_on),
