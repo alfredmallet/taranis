@@ -245,7 +245,9 @@ def template(params):
     n = params.particles["n"]
     like = jax.ShapeDtypeStruct((params.n_ens, n, 3), jnp.float64)
     return ParticleState(x=like, v=like,
-                         w=jax.ShapeDtypeStruct((params.n_ens, n, NWORK), jnp.float64))
+                         w=jax.ShapeDtypeStruct((params.n_ens, n, NWORK), jnp.float64),
+                         rid=jax.ShapeDtypeStruct((params.n_ens, n, 2), jnp.int64),
+                         last=jax.ShapeDtypeStruct((params.n_ens,), jnp.int64))
 
 
 def push_ensembles(pstate, state, kgrid, params, dt):
