@@ -15,6 +15,7 @@ import numpy as np
 from . import boris
 from .fields import (EPAR_PROJECT_MASK, FIELD_PIECES, NWORK, WORK_PIECES, assemble_stacked,
                      particle_fields, resolve_mask)
+from .reorder import Morton_Z_order_particle_state_3d
 
 
 class ParticleState(NamedTuple):
@@ -23,6 +24,7 @@ class ParticleState(NamedTuple):
     w: jnp.ndarray   # (n_ens, n, NWORK) float64, cumulative work per unit mass since init,
                      # split by WORK_PIECES; a piece off in the mask stays exactly 0
     rid: jnp.ndarray # (n_ens, n, 2) int64, rank and rank-unique ID
+    last: jnp.ndarray # (n_ens) int64, last push step int(state.t/dt_reorder)
 
 
 # per-ensemble scan-ys diagnostics, in the order `moments` stacks them
@@ -124,7 +126,7 @@ def _normalize_ensemble(ens, i, b0_default):
     where = f"particles['ensembles'][{i}]"
     if not isinstance(ens, dict):
         raise ValueError(f"{where} must be a dict, got {ens!r}")
-    allowed = ("qm", "init", "mask", "epar_project", "B0") + FIELD_PIECES
+    allowed = ("qm", "init", "mask", "epar_project", "B0", "dt_reorder") + FIELD_PIECES
     unknown = sorted(k for k in ens if k not in allowed)
     if unknown:
         raise ValueError(f"unknown key(s) {unknown} in {where}; expected a subset of {list(allowed)}")
@@ -137,6 +139,8 @@ def _normalize_ensemble(ens, i, b0_default):
         raise ValueError(f"{where}['B0'] must be > 0, got {b0}")
     mask = _normalize_mask(ens, where)
     project = _bool(ens.get("epar_project", False), f"{where}['epar_project']")
+    if "dt_reorder" not in ens:
+        dt_reorder = jnp.inf
     if project and mask != EPAR_PROJECT_MASK:
         raise ValueError(
             f"{where} sets 'epar_project' with mask {mask}; the projection is defined only "
@@ -148,7 +152,8 @@ def _normalize_ensemble(ens, i, b0_default):
             "B0": b0,
             "init": _normalize_init(ens.get("init"), where),
             "mask": mask,
-            "epar_project": project}
+            "epar_project": project,
+            "dt_reorder": dt_reorder}
 
 
 def _normalize_mask(ens, where):
@@ -206,7 +211,7 @@ def init_particles(params):
     n = cfg["n"]
     dims = params.spatial_dimensions
     key = jax.random.key(cfg["seed"])
-    xs, vs = [], []
+    xs, vs, rids, lasts = [], [], [], []
     for e, ens in enumerate(cfg["ensembles"]):
         kx, kv = jax.random.split(jax.random.fold_in(key, e))
         # 2D draws two coordinates, not three: the z column is exactly 0 and the stream
@@ -223,8 +228,14 @@ def init_particles(params):
             vs.append(jnp.stack([init["vperp"] * jnp.cos(theta),
                                  init["vperp"] * jnp.sin(theta),
                                  jnp.full((n,), init["vz"], dtype=jnp.float64)], axis=1))
+        #always reorder on first step
+        lasts.append(-1)
+        #explictly set rank to 0 for now
+        rids.append(jnp.stack([jnp.zeros(n, dtype=jnp.int64),
+                               jnp.arange(0,n,dtype=jnp.int64)], axis=1))
     zeros = jnp.zeros((len(cfg["ensembles"]), n, NWORK), dtype=jnp.float64)
-    return ParticleState(x=jnp.stack(xs), v=jnp.stack(vs), w=zeros)
+    return ParticleState(x=jnp.stack(xs), v=jnp.stack(vs), w=zeros,
+                         rid=jnp.stack(rids), last=jnp.stack(lasts))
 
 
 def template(params):
@@ -244,10 +255,10 @@ def push_ensembles(pstate, state, kgrid, params, dt):
     pf = particle_fields(state, kgrid, params,
                          resistive=any(e["mask"]["ez_resistive"] for e in ensembles),
                          forcing=any(e["mask"]["ez_forcing"] for e in ensembles))
-    xs, vs, ws, bs = [], [], [], []
-    ens_to_reorder = []
-
+    xs, vs, ws, bs, lasts = [], [], [], [], []
     for e, ens in enumerate(ensembles):
+        lasts.append(state.t/ens["dt_reorder"]).astype(jnp.int64))
+        pstate = Morton_Z_order_particle_state_3d(pstate, ens, params, lasts[e])
         F, ez_on = assemble_stacked(pf, ens["mask"], B0=ens["B0"])
         x, v, dw, b = boris.push_tracked(pstate.x[e], pstate.v[e], F, len(ez_on),
                                          ens["qm"], dt, params, substeps=cfg["substeps"],
@@ -262,5 +273,5 @@ def push_ensembles(pstate, state, kgrid, params, dt):
         ws.append(pstate.w[e] + jnp.stack(cols, axis=1))
         bs.append(b)
     pstate = ParticleState(x=jnp.stack(xs), v=jnp.stack(vs), w=jnp.stack(ws),
-                           rid=pstate.rid)
+                           rid=pstate.rid, last=jnp.stack(lasts))
     return pstate, moments(pstate, jnp.stack(bs))
