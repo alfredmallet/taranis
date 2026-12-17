@@ -25,6 +25,11 @@
 #         injects eps*dt with NO self term unless the scale is capped.
 #   F2.8  kperp_kz_spectrum sums, rows and every (kz, k_perp) cell against an independent
 #         2-D histogram; spectral_break on synthetic spectra, with and without kmin.
+#   F2.9  the transfer by term and shell to shell: the four terms sum to transfer()'s T_E
+#         bin by bin, split into the flow- and magnetic-energy rates of the solver's N, and
+#         obey their conservation laws; shell_transfer's (anti)symmetries and row sums; and
+#         BOTH against a first-principles real-space evaluation of the vector-form triple
+#         products on a 2x padded grid (numpy only), which fixes every sign. cascade_time.
 #
 # Both precision sessions run this file except the fp64-marked order measurements; the fp32
 # tolerances are the measured floors. pytest: `pytest tests/test_flrmhd_diagnostics.py`.
@@ -528,6 +533,157 @@ def test_subfilter_edge_convention_at_default_bins():
                         f"Pi_sf(end) == Pi(kcut) == -sum_(k < kcut) T, E and H (err {e:.1e})",
                         e <= 10*TOL and abs(Pis[-1] - wantE) <= 10*TOL*scaleE
                         and int(on.sum()) >= 2 and edgeE > 1e-3 and edgeH > 1e-3, f"{e:.3e}")
+
+
+# ---------------------------------------------------------------------------- gate F2.9
+
+def _pad2(fk):
+    """rfft2 coefficients (nx, ny//2+1) of a dealiased field -> real space on a (2nx, 2ny)
+    grid (numpy only): the products below are then exact, with no aliasing at all."""
+    nx, nyh = fk.shape
+    ny = 2*(nyh - 1)
+    out = np.zeros((2*nx, ny + 1), dtype=complex)
+    out[:nx//2, :nyh] = fk[:nx//2]
+    out[-(nx//2):, :nyh] = fk[-(nx//2):]
+    return np.fft.irfft2(4.0*out, s=(2*nx, 2*ny))
+
+
+def _vec_ref(params):
+    """(perp(c), dot3(recv, adv, giver)) on k-space potentials, numpy only: perp(c) = the
+    real-space zhat x grad c on the padded grid, dot3 = <w_recv . (v_adv . grad) w_giver>."""
+    kx = (TWO_PI/params.Lx)*np.fft.fftfreq(params.nx, 1.0/params.nx)[:, None]
+    ky = (TWO_PI/params.Ly)*np.arange(params.ny//2 + 1)[None, :]
+
+    def perp(c):
+        return _pad2(-1j*ky*c), _pad2(1j*kx*c)
+
+    def dot3(recv, adv, giver):
+        r, v = perp(recv), perp(adv)
+        tot = 0.0
+        for rc, comp in zip(r, (-1j*ky*giver, 1j*kx*giver)):
+            tot = tot + np.mean(rc*(v[0]*_pad2(1j*kx*comp) + v[1]*_pad2(1j*ky*comp)))
+        return float(tot)
+
+    return dot3
+
+
+def test_transfer_by_term_and_shell_to_shell():
+    with checks() as c:
+        for label, kw, rho_i, Z, tau in _CASES + (("2D 32^2, rho_i = 0", {}, 0.0, 1.0, 0.5),):
+            params = _flr(rho_i, tau=tau, Z=Z, **kw)
+            kgrid = jr.setup_kgrids(params)
+            state = _state(params, seed=5)
+            f = np.asarray(state.fields)
+            N = _nonlinear(params, kgrid, state)
+            w = weights(params, rho_i, Z/tau)
+            bf = 1.37
+            dk = min(TWO_PI/params.Lx, TWO_PI/params.Ly)*bf
+            k, tp, tm, _ = (np.asarray(v, dtype=float)
+                            for v in dgf.transfer(state, kgrid, params, bin_factor=bf))
+            kt, terms = dgf.transfer_terms(state, kgrid, params, bin_factor=bf)
+            t = {n: np.asarray(v, dtype=float) for n, v in terms.items()}
+            scale = np.abs(tp + tm).sum()
+            e = _rel(sum(t.values()), tp + tm, scale)
+            c.check(f"{label}: adv_u + lorentz + adv_b + stretch == T_plus + T_minus bin by "
+                    f"bin ({e:.1e} of sum|T_E|), on transfer()'s bins",
+                    tuple(t) == dgf.TERMS and np.array_equal(np.asarray(kt), k) and e <= TOL)
+            # the flow / magnetic energy rates under the solver's N, independent weights
+            nrm = norm(params)
+            flow = w["yfac"]*w["Gpe"]*np.real(np.conj(f[0])*N[0])/nrm
+            mag = w["yfac"]*w["ksq"]*np.real(np.conj(f[1])*N[1])/nrm
+            _, (bflow, bmag) = _np_binned(kgrid, params, (flow, mag), bf)
+            nb = k.size
+            ef = _rel((t["adv_u"] + t["lorentz"])*dk, bflow[:nb], scale*dk)
+            em = _rel((t["adv_b"] + t["stretch"])*dk, bmag[:nb], scale*dk)
+            c.check(f"{label}: adv_u + lorentz == the flow-energy rate (1/2 G pe |phi|^2) of "
+                    f"the solver's N ({ef:.1e}), adv_b + stretch == the magnetic ({em:.1e})",
+                    ef <= TOL and em <= TOL, f"{ef:.3e}, {em:.3e}")
+            s = {n: v.sum()/scale for n, v in t.items()}
+            c.check(f"{label}: sum_k adv_u = {s['adv_u']:.1e}, sum_k adv_b = {s['adv_b']:.1e}, "
+                    f"sum_k (lorentz + stretch) = {s['lorentz'] + s['stretch']:.1e}; the "
+                    f"exchange is live (sum_k lorentz = {s['lorentz']:+.3f} of sum|T_E|)",
+                    max(abs(s["adv_u"]), abs(s["adv_b"]), abs(s["lorentz"] + s["stretch"])) <= TOL
+                    and abs(s["lorentz"]) > 1e-3
+                    and all(np.abs(v).sum() > 0.02*scale for v in t.values()))
+            if rho_i > 0:
+                try:
+                    dgf.shell_transfer(state, kgrid, params)
+                    msg = ""
+                except NotImplementedError as err:
+                    msg = str(err)
+                c.check(f"{label}: shell_transfer at rho_i > 0 is a NotImplementedError",
+                        "rho_i = 0" in msg, msg)
+
+        # rho_i = 0: shell to shell, 2D and z_spectral
+        for label, kw in (("2D non-square", _NSQ), ("z_spectral non-cubic", _NSQ3)):
+            params = _flr(0.0, **kw)
+            kgrid = jr.setup_kgrids(params)
+            state = _state(params, seed=8)
+            edges, S = dgf.shell_transfer(state, kgrid, params)
+            S = {n: np.asarray(v, dtype=float) for n, v in S.items()}
+            n = edges.size - 1
+            kmag = np.sqrt(np.asarray(kgrid.ksq, dtype=float))
+            modal = dgf._term_modal(state.fields, kgrid, params)
+            rows = [np.histogram(kmag.ravel(), bins=edges,
+                                 weights=_zsum(m).ravel()/norm(params))[0] for m in modal]
+            scale = sum(np.abs(r).sum() for r in rows)
+            dealiased = np.asarray(kgrid.dealias).reshape(-1, *kmag.shape)[0] > 0
+            c.check(f"{label}: shell_edges covers every dealiased mode with k_perp > 0 "
+                    f"({n} shells, {edges[0]:.2f} .. {edges[-1]:.2f}), none empty",
+                    tuple(S) == dgf.SHELL_TERMS and S["uu"].shape == (n, n)
+                    and edges[0] < kmag[kmag > 0].min() and edges[-1] >= kmag[dealiased].max()
+                    and np.all(np.histogram(kmag[dealiased], bins=edges)[0] > 0))
+            a = max(np.abs(S["uu"] + S["uu"].T).max(), np.abs(S["bb"] + S["bb"].T).max(),
+                    np.abs(S["bu"] + S["ub"].T).max())/scale
+            c.check(f"{label}: uu, bb antisymmetric and bu[K,Q] = -ub[Q,K] ({a:.1e} of the "
+                    f"summed |transfer|)", a <= TOL)
+            e = max(_rel(S[name].sum(axis=1), r, scale) for name, r in zip(dgf.SHELL_TERMS, rows))
+            c.check(f"{label}: sum over giver shells of uu, bu, bb, ub == adv_u, lorentz, "
+                    f"adv_b, stretch per receiver shell -- vector form against potential form "
+                    f"({e:.1e})", e <= TOL)
+            off = sum(np.abs(v - np.diag(np.diag(v))).sum() for v in S.values())/scale
+            c.check(f"{label}: the off-diagonal transfers are live ({off:.2f})", off > 0.1)
+
+        # first principles (2D, rho_i = 0): the real-space mean of the triple products on a
+        # 2x padded grid, shells built by hand. Fixes the sign and meaning of every entry.
+        params = _flr(0.0, nx=24, ny=24)
+        kgrid = jr.setup_kgrids(params)
+        state = _state(params, seed=12)
+        phi, psi = (np.asarray(state.fields)[i, 0] for i in (0, 1))
+        dot3 = _vec_ref(params)
+        edges = np.array([0.5, 2.5, 4.5, 9.0])
+        _, S = dgf.shell_transfer(state, kgrid, params, edges=edges)
+        S = {n: np.asarray(v, dtype=float) for n, v in S.items()}
+        kmag = np.sqrt(np.asarray(kgrid.ksq, dtype=float))
+        sh = [(kmag >= edges[i]) & (kmag < edges[i + 1]) for i in range(3)]
+        ref = {n: np.zeros((3, 3)) for n in dgf.SHELL_TERMS}
+        for K in range(3):
+            for Q in range(3):
+                ref["uu"][K, Q] = -dot3(phi*sh[K], phi, phi*sh[Q])
+                ref["bu"][K, Q] = +dot3(phi*sh[K], psi, psi*sh[Q])
+                ref["bb"][K, Q] = -dot3(psi*sh[K], phi, psi*sh[Q])
+                ref["ub"][K, Q] = +dot3(psi*sh[K], psi, phi*sh[Q])
+        scale = max(np.abs(v).max() for v in ref.values())
+        for name in dgf.SHELL_TERMS:
+            e = _rel(S[name], ref[name], scale)
+            c.check(f"first principles: {name}[K,Q] == the padded-grid mean of its triple "
+                    f"product, 3x3 shells ({e:.1e}; max|{name}| = "
+                    f"{np.abs(ref[name]).max()/scale:.2f})",
+                    e <= TOL and np.abs(ref[name]).max() > 0.05*scale, f"{e:.3e}")
+        _, terms = dgf.transfer_terms(state, kgrid, params, bin_factor=1.0)
+        full = dict(adv_u=-dot3(phi, phi, phi), lorentz=dot3(phi, psi, psi),
+                    adv_b=-dot3(psi, phi, psi), stretch=dot3(psi, psi, phi))
+        tot = {n: float(np.asarray(v, dtype=float).sum()) for n, v in terms.items()}
+        e = max(abs(tot[n] - full[n]) for n in full)/abs(full["lorentz"])
+        c.check(f"first principles: the box totals of the four terms == <u.(u.grad)u> etc. "
+                f"({e:.1e} of |lorentz total|)", e <= TOL)
+
+        # cascade_time: Pi averaged onto the centres, NaN where the flux is not positive
+        k = np.array([1.0, 2.0, 3.0])
+        tau = dgf.cascade_time(k, np.array([4.0, 2.0, 1.0]), k + 0.5, np.array([2.0, 2.0, -6.0]))
+        c.check(f"cascade_time: k E/Pi with Pi at the bin centres, NaN where Pi <= 0 "
+                f"({tau.tolist()})",
+                np.allclose(tau[:2], [4.0, 2.0]) and np.isnan(tau[2]))
 
 
 # ---------------------------------------------------------------------------- gate F2.6
@@ -1093,7 +1249,9 @@ def test_module_is_listed():
                 and not any(hasattr(dg, n) for n in ("helicity", "perp_spectra", "fluxes",
                                                      "budget", "spectral_break", "injection",
                                                      "transfer", "dissipation",
-                                                     "kperp_kz_spectrum"))
+                                                     "kperp_kz_spectrum", "transfer_terms",
+                                                     "shell_transfer", "shell_edges",
+                                                     "cascade_time"))
                 and dg.energy is dg.rmhd.energy)
         for name in ("energy", "helicity", "perp_spectra", "kperp_kz_spectrum", "dissipation",
                      "injection", "transfer", "fluxes", "budget", "spectral_break"):
@@ -1107,7 +1265,8 @@ def test_module_is_listed():
         ko = jr.setup_kgrids(pf, overrides={"rho_i": 0.5})
         sf = jr.initialize(lambda x, y: jnp.stack([jnp.cos(x) + 0*y, jnp.sin(y) + 0*x]), pf)
         for name in ("energy", "helicity", "imbalance", "perp_spectra", "kperp_kz_spectrum",
-                     "dissipation", "injection", "transfer", "fluxes", "budget"):
+                     "dissipation", "injection", "transfer", "fluxes", "budget",
+                     "transfer_terms", "shell_transfer"):
             msgs = []
             # RMHD params + RMHD kgrid; overridden FLRMHD kgrid; and an FLRMHD Parameters
             # handed an RMHD kgrid (same shapes, no FLR factors)

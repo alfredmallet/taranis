@@ -216,6 +216,13 @@ Suggested order:
     turns on each bass onset, and `--zoom-out` pulls the camera back through the periodic
     tiling. `music_turbulence_check.py` is their
     gate (`TARANIS_PRECISION=64`).
+22. **cascade-budget-2D.ipynb** + `cascade_budget_run.py` — where the energy goes in forced
+    2D MHD turbulence: the scale-by-scale budget (transfer, injection, dissipation, flux),
+    the flux split by the term that carries it (`diagnostics.flrmhd.transfer_terms`), the
+    shell-to-shell transfer maps (`shell_transfer`) and the measured cascade time against
+    the eddy turnover time (`cascade_time`). Written for a reader who knows the equations
+    but not the cascade literature. `TARANIS_CB_PROFILE=smoke|mvp|full` (64², 256², 512²);
+    the notebook reads the most ambitious profile on disk.
 
 To run a 3D example under MPI instead: `pip install -e ".[mpi]"`, convert the notebook to a
 script and `mpirun -n <N> python script.py` with `nz % N == 0` (`comm_backend` then

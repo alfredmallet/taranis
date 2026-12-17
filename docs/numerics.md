@@ -1732,6 +1732,59 @@ numbers — pass `setup_kgrids(params)` of the same `params`.
   `E⁻` separately (`H = Σ(E⁺_k − E⁻_k)/v_ph(k)` is not `E⁺ − E⁻`), so `Σ_k T±` does
   not vanish, `Π±` at the last edge is not a round-off residual, and the channel
   sub-filter fluxes differ from the full `Π±(kcut)`; only at `ρ_i = 0` do they agree.
+- **Transfer by term, `transfer_terms`** → `(k, dict(adv_u, lorentz, adv_b, stretch))`
+  (2026-12-17): the energy transfer `T_E(k)` split by the term of the equations that
+  carries it. With `u_e = ẑ×∇φ_e`, `b = ẑ×∇ψ`, the model in velocity form is
+  `∂_t n̂ = −u_e·∇n̂ + b·∇j` and `∂_t b = −(u_e·∇)b + (b·∇)u_e`, and the four spectral
+  densities are, per mode (ky-doubled, shared normalization),
+
+  ```
+  adv_u   = +Re(φ_e* D[{φ_e, n̂}])          flow energy moved between scales by advection
+  lorentz = −Re(φ_e* D[{ψ, j}])            magnetic → flow energy, the Lorentz force
+  adv_b   = +Re(ψ* A[φ_e, ψ])              magnetic energy moved between scales by advection
+  stretch = −Re(ψ* A[ψ, φ_e])              flow → magnetic energy, field-line stretching
+  A[a, c] = ẑ·∇×[(v_a·∇)(ẑ×∇c)] ,  v_a = ẑ×∇a      (D = the 2/3 dealias, applied in A too)
+  ```
+
+  "Flow energy" is `½G·pe|φ|²` (`E_ion + E_e`; the kinetic energy at `ρ_i = 0`) and
+  "magnetic" is `½k⊥²|ψ|²`. Exact statements, all gated: `adv_u + lorentz + adv_b +
+  stretch = T₊ + T₋` of `transfer` bin by bin; `adv_u + lorentz` is the rate of the
+  flow energy and `adv_b + stretch` of the magnetic energy under the solver's `N`;
+  `Σ_k adv_u = Σ_k adv_b = 0` and `Σ_k (lorentz + stretch) = 0` (round-off), so the two
+  advection terms only move energy across k within one reservoir and the other two
+  exchange it between reservoirs. These hold for a DEALIASED state (anything from
+  `initialize` or the stepper): the induction split uses the product rule, which the
+  discrete derivative obeys only on band-limited fields. Cost: 14 inverse and 8 forward
+  transforms. Valid at any `ρ_i` and in `z_spectral` 3D (the perpendicular nonlinearity
+  plane by plane; the linear `kz` term moves no energy across `k⊥`).
+- **Shell-to-shell transfer, `shell_transfer`** → `(edges, dict(uu, bu, bb, ub))`,
+  **`ρ_i = 0` only** (`NotImplementedError` otherwise). Each entry is an `(n, n)` array
+  `T[K, Q]`: the rate at which the modes of receiver shell K gain energy from the
+  modes of giver shell Q through that term, the advecting/mediating field unfiltered
+  (the convention of Dar, Verma & Eswaran 2001 and Alexakis, Mininni & Pouquet 2005):
+
+  ```
+  uu[K,Q] = −⟨u_K·(u·∇)u_Q⟩     bu[K,Q] = +⟨u_K·(b·∇)b_Q⟩      (receiver u)
+  bb[K,Q] = −⟨b_K·(u·∇)b_Q⟩     ub[K,Q] = +⟨b_K·(b·∇)u_Q⟩      (receiver b)
+  ```
+
+  NOT divided by shell widths (rates, so sums close). `uu` and `bb` are antisymmetric,
+  `bu[K,Q] = −ub[Q,K]` (energy leaving `b_Q` for `u_K` is the energy `u_K` gains), and
+  `Σ_Q` of each is `transfer_terms`' `adv_u`, `lorentz`, `adv_b`, `stretch` summed over
+  shell K — the last a cross-check between the vector form used here and the
+  potential form used there. Shells are `[lo, hi)` in `k⊥`, the last closed;
+  `shell_edges(params, ratio=2^(1/4))` gives the default: unit-width shells from
+  `k_unit/2` until geometric spacing is wider, geometric from there to the dealiased
+  `k⊥,max`. One giver shell costs 8 inverse + 8 forward transforms. At `ρ_i > 0` the
+  flow energy is not `½|u_e|²` and the vector-form `uu` no longer sums to `adv_u`; a
+  finite-`ρ_i` shell decomposition is not built.
+- **Cascade time, `cascade_time(k, E, K, Pi)`** (host numpy): `τ(k) = k·E(k)/Π(k)`, the
+  time for the measured flux to carry away the energy `k·E(k)` at scale k, with `Π`
+  averaged from the bin edges `K` onto the centres `k`; NaN where `Π ≤ 0`. It is a
+  measured quantity only on TIME-AVERAGED `E` and `Π` — an instantaneous `Π(K)`
+  changes sign. Compare with the eddy turnover estimate `1/(k·δu_k)`, `δu_k =
+  √(2k·E(k))` (the `kinetic_spectrum`/`delta_u` convention): in a constant-flux range
+  with `Π ~ δu³k` the two agree up to the Kolmogorov constant.
 - `budget` → `dict(eps, eps_perp, eps_z, dEdt, eps_H, epsH_perp, epsH_z, dHdt,
   closure_E, closure_H)`: `dEdt = ε − ε_⊥ − ε_z`, `dHdt = ε_H − ε_H,⊥ − ε_H,z`
   (instantaneous; `ε`, `ε_H` are `injection`'s cross terms), all `E` sinks

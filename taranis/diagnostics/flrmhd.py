@@ -1,6 +1,7 @@
 # FLR-MHD diagnostics (plans/FLRMHD_PLAN.md rung F2): energies and generalized helicity,
 # generalized-Elsasser spectra, dissipation and injection rates, nonlinear transfers and
-# fluxes (with the sub-filter transfer at a cutoff), the E and H budgets, and a spectral-break
+# fluxes (with the sub-filter transfer at a cutoff), the transfer by term and shell to
+# shell, the E and H budgets, and a spectral-break
 # fit. Conventions of record: docs/numerics.md "FLR-MHD" -> "Diagnostics, flux and budget
 # conventions". Read-only observers: diagnostics -> physics, never back.
 #
@@ -19,8 +20,9 @@
 import jax.numpy as jnp
 import numpy as np
 
-from ..physics import construct_rhs, equation_registry, flrmhd, rmhd
-from ..physics.shared_physics import perp_reduce
+from .. import grids
+from ..physics import construct_rhs, equation_registry, flrmhd, gdi, rmhd
+from ..physics.shared_physics import bracket, grad_fields, perp_reduce
 from .core import _binned, _perp_bins
 
 
@@ -301,6 +303,126 @@ def fluxes(state, kgrid, params, bin_factor=2.0, kcut=None):
     dk = min(2*np.pi/params.Lx, 2*np.pi/params.Ly)*bin_factor
     Pp, Pm, PH = (-jnp.cumsum(T)*dk for T in (Tp, Tm, TH))
     return k + 0.5*dk, Pp + Pm, Pp, Pm, PH
+
+
+# ------------------------------------------------- transfer by term, and shell to shell
+# docs/numerics.md "Diagnostics, flux and budget conventions": transfer_terms,
+# shell_transfer, cascade_time. u_e = zhat x grad phi_e, b = zhat x grad psi; v.grad f =
+# bracket(grad a, grad f) for v = zhat x grad a.
+
+def _dealiased_bracket(ga, gb, kgrid, params):
+    return grids.fft(bracket(ga, gb), params)*kgrid.dealias
+
+
+def _advected_curl(ga, c, kgrid, params):
+    # A[a, c] = zhat.curl[(v_a.grad)(zhat x grad c)] in k space, dealiased; ga = the
+    # real-space gradient of the advecting potential a, c a k-space potential. The inner
+    # product of w_r = zhat x grad r with a force F is -Re(conj(r) * curl_z F) per mode.
+    gcx, gcy = grad_fields((1j*kgrid.kx*c, 1j*kgrid.ky*c), kgrid, params)
+    Fx, Fy = grids.fft(jnp.stack([-bracket(ga, gcy), bracket(ga, gcx)]), params)
+    return (1j*kgrid.kx*Fy - 1j*kgrid.ky*Fx)*kgrid.dealias
+
+
+def _term_modal(fields, kgrid, params):
+    # per-mode (adv_u, lorentz, adv_b, stretch), ky-doubled, un-normalized
+    eq = kgrid.eq
+    phi, psi = fields[0], fields[1]
+    phie = eq.pe*phi
+    gphie, gpsi, gn, gj = grad_fields((phie, psi, -eq.G*phi, -kgrid.ksq*psi), kgrid, params)
+    y = kgrid.yfac
+    adv_u = jnp.real(jnp.conj(phie)*_dealiased_bracket(gphie, gn, kgrid, params))*y
+    lorentz = -jnp.real(jnp.conj(phie)*_dealiased_bracket(gpsi, gj, kgrid, params))*y
+    adv_b = jnp.real(jnp.conj(psi)*_advected_curl(gphie, psi, kgrid, params))*y
+    stretch = -jnp.real(jnp.conj(psi)*_advected_curl(gpsi, phie, kgrid, params))*y
+    return adv_u, lorentz, adv_b, stretch
+
+
+TERMS = ("adv_u", "lorentz", "adv_b", "stretch")
+SHELL_TERMS = ("uu", "bu", "bb", "ub")
+
+
+def transfer_terms(state, kgrid, params, bin_factor=2.0):
+    # (k, dict(adv_u, lorentz, adv_b, stretch)): the energy transfer T_E(k) of transfer()
+    # split by the term that carries it, as spectral densities on transfer()'s bins:
+    #   adv_u    flow energy moved between scales by advection, -u_e.grad nhat   (sum_k = 0)
+    #   lorentz  magnetic -> flow energy, the Lorentz force b.grad j
+    #   adv_b    magnetic energy moved between scales by advection, -(u_e.grad)b (sum_k = 0)
+    #   stretch  flow -> magnetic energy, field-line stretching (b.grad)u_e
+    # adv_u + lorentz + adv_b + stretch = T_plus + T_minus bin by bin, and sum_k(lorentz +
+    # stretch) = 0. "Flow" energy is (1/2) G pe |phi|^2 (kinetic at rho_i = 0). Needs a
+    # dealiased state (any state from initialize or the stepper).
+    _check_kgrid(kgrid, params)
+    out = _binned_perp(_term_modal(state.fields, kgrid, params), kgrid, params, bin_factor)
+    return out[0], dict(zip(TERMS, out[1:]))
+
+
+def shell_edges(params, ratio=2.0**0.25):
+    # default shell edges for shell_transfer: unit-width (kunit) shells from kunit/2 until
+    # geometric spacing by `ratio` is wider, geometric from there, the last edge just beyond
+    # the largest dealiased k_perp. ratio <= 1 gives unit-width shells throughout.
+    kunit = _perp_bins(params)[0]
+    _, _, ksq, _, _, perp_dealias = gdi._perp_grids_np(params)
+    kmax = float(np.sqrt(np.max(ksq[perp_dealias])))
+    e = [0.5]
+    while e[-1] <= kmax/kunit:
+        e.append(max(e[-1] + 1.0, e[-1]*ratio))
+    return np.asarray(e)*kunit
+
+
+def shell_transfer(state, kgrid, params, edges=None):
+    # (edges, dict(uu, bu, bb, ub)), each (n, n) with T[K, Q] = the rate at which the modes
+    # of receiver shell K gain energy from the modes of giver shell Q:
+    #   uu = -<u_K.(u.grad)u_Q>    bu = +<u_K.(b.grad)b_Q>    (receiver u)
+    #   bb = -<b_K.(u.grad)b_Q>    ub = +<b_K.(b.grad)u_Q>    (receiver b)
+    # NOT divided by shell widths. uu, bb antisymmetric; bu[K,Q] = -ub[Q,K]; sum over Q of
+    # each = transfer_terms' adv_u, lorentz, adv_b, stretch summed over shell K (when the
+    # shells cover every energy-carrying mode, as shell_edges' do). Shells are [lo, hi) in
+    # k_perp, the last closed. rho_i = 0 ONLY: at finite rho_i the flow energy is not
+    # (1/2)|u_e|^2 and the vector-form uu does not sum to adv_u. One giver shell costs 16
+    # transforms. Needs a dealiased state.
+    _check_kgrid(kgrid, params)
+    if not flrmhd._rmhd_limit(params):
+        raise NotImplementedError("diagnostics.flrmhd.shell_transfer is built for rho_i = 0 "
+                                  "(RMHD through the FLRMHD recipe) only: see docs/numerics.md "
+                                  "'Shell-to-shell transfer'")
+    edges = shell_edges(params) if edges is None else np.asarray(edges, dtype=float)
+    if edges.ndim != 1 or edges.size < 2 or not np.all(np.diff(edges) > 0):
+        raise ValueError(f"shell_transfer: edges must be increasing, at least 2; got {edges!r}")
+    n = edges.size - 1
+    phi, psi = state.fields[0], state.fields[1]
+    gphi, gpsi = grad_fields((phi, psi), kgrid, params)
+    kmag = jnp.sqrt(kgrid.ksq)
+    y = kgrid.yfac
+    jedges = jnp.asarray(edges, dtype=kgrid.ksq.dtype)
+
+    def shells(modal):
+        return jnp.histogram(kmag, bins=jedges, weights=perp_reduce(modal, params, axis=0))[0]
+
+    out = {name: [] for name in SHELL_TERMS}
+    for q in range(n):
+        hi = (kmag <= edges[q + 1]) if q == n - 1 else (kmag < edges[q + 1])
+        mask = (kmag >= edges[q]) & hi
+        phiq, psiq = phi*mask, psi*mask
+        out["uu"].append(shells(jnp.real(jnp.conj(phi)*_advected_curl(gphi, phiq, kgrid, params))*y))
+        out["bu"].append(shells(-jnp.real(jnp.conj(phi)*_advected_curl(gpsi, psiq, kgrid, params))*y))
+        out["bb"].append(shells(jnp.real(jnp.conj(psi)*_advected_curl(gphi, psiq, kgrid, params))*y))
+        out["ub"].append(shells(-jnp.real(jnp.conj(psi)*_advected_curl(gpsi, phiq, kgrid, params))*y))
+    return edges, {name: jnp.stack(cols, axis=1) for name, cols in out.items()}
+
+
+def cascade_time(k, E, K, Pi):
+    # tau(k) = k E(k)/Pi(k): the time for the flux Pi to carry away the energy k*E(k) at
+    # scale k. (k, E) a spectral density on bin centres (perp_spectra), (K, Pi) a flux on the
+    # upper bin edges of the SAME bins (fluxes); Pi is averaged onto the centres (Pi = 0 at
+    # the lower edge of the first bin). NaN where Pi <= 0. Host numpy. Meaningful on
+    # TIME-AVERAGED E and Pi only: an instantaneous Pi(K) changes sign.
+    k, E, K, Pi = (np.asarray(v, dtype=float) for v in (k, E, K, Pi))
+    if not (k.shape == E.shape == K.shape == Pi.shape and k.ndim == 1):
+        raise ValueError("cascade_time: k, E, K, Pi must be 1-d arrays of one length (the "
+                         "outputs of perp_spectra and fluxes at the same bin_factor)")
+    Pc = 0.5*(Pi + np.concatenate([[0.0], Pi[:-1]]))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(Pc > 0, k*E/Pc, np.nan)
 
 
 # -------------------------------------------------------------------------- spectral break

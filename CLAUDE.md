@@ -600,7 +600,10 @@ record: docs/numerics.md § "FLR-MHD" — change the docs first, then the module
   is plan rung F3b, not built.
 - **Diagnostics**: `diagnostics/flrmhd.py` (`energy`, `helicity`, `imbalance`,
   `perp_spectra`, `kperp_kz_spectrum`, `dissipation`, `injection`, `budget`, `transfer`,
-  `fluxes` — both take `kcut=` for the sub-filter transfer — and `spectral_break`), in
+  `fluxes` — both take `kcut=` for the sub-filter transfer — `transfer_terms` (T_E split
+  into `adv_u`/`lorentz`/`adv_b`/`stretch`, any rho_i), `shell_transfer` + `shell_edges`
+  (shell-to-shell `uu`/`bu`/`bb`/`ub`, **rho_i = 0 only**), `cascade_time`, and
+  `spectral_break`), in
   `__all__` with no top-level re-exports. **The RMHD diagnostics are silently WRONG on an
   FLRMHD state at rho_i > 0** (`diagnostics.energy` returns the RMHD energy): use the
   flrmhd module. Its functions reject a non-FLRMHD or overridden kgrid but cannot detect a
@@ -616,6 +619,11 @@ record: docs/numerics.md § "FLR-MHD" — change the docs first, then the module
   `test_flrmhd_conservation.py`, `test_flrmhd_forcing.py`, `test_flrmhd_diagnostics.py`;
   `tests/_flrmhd_testing.py` holds the numpy-only references and must never import the
   module under test.
+- The term split and shell maps need a DEALIASED state (the induction split uses the
+  product rule) and run unchanged in 2D and `z_spectral` 3D; `examples/cascade_budget_run.py`
+  + `examples/cascade-budget-2D.ipynb` (`TARANIS_CB_PROFILE` = smoke/mvp/full, forced 2D,
+  rho_i = 0) is the worked example. Its `E_b` never saturates (2D inverse cascade of
+  `<psi^2>` to k = 1) — the flux range is steady, the box-scale field is not.
 - Science: `examples/helicity_barrier_run.py` (`TARANIS_HB_PROFILE` = smoke/m1/full; runs
   `imb`/`bal`/`rmhd`, resumable by rerunning) + `examples/helicity-barrier.ipynb` are built
   and smoke-tested, NOT run: no barrier has been reproduced in taranis yet, and the script's
