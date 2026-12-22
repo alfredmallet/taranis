@@ -147,7 +147,7 @@ def save_snapshot(isnap,state,mngr,params=None,pstate=None):
                          "state._replace(forcing_scale=jnp.zeros((params.n_ou,))).")
     if pstate is None:
         return mngr.save(isnap,args=ocp.args.StandardSave(state))
-    # reorder particles by id TODO:reorder by rank for multi-GPU
+    # Put each ensemble in rank and particle ID order for the checkpoint.
     pstate = rid_order_particle_state(pstate)
     # composite write: the state keeps the _ITEM subdir it has without particles
     return mngr.save(isnap,args=ocp.args.Composite(**{_ITEM: ocp.args.StandardSave(state),

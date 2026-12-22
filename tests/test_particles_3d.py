@@ -53,7 +53,7 @@
 # the work arithmetic and the gathered samples are fp64 whatever the field precision).
 # Script: `python tests/test_particles_3d.py`.
 from _rmhd_testing import (bootstrap, checks, fit_order, fresh_params, managed_manager,
-                           snap_dir)
+                           matching_particle_rows, snap_dir)
 
 bootstrap()
 
@@ -376,13 +376,14 @@ def _e2d_live(dt, zs):
     kgrid = jr.setup_kgrids(params)
     s0 = jr.initialize(_e2d_ic, params)
     p0 = init_particles(params)
-    x0 = np.asarray(p0.x)
-    a = _pz_per_ensemble(s0, p0, params)
     (sT, pT), _ys = _evolve((s0, p0), kgrid, params, int(round(_LIVE_T / dt)))
-    b = _pz_per_ensemble(sT, pT, params)
+    rows0, rowsT = matching_particle_rows(p0.rid, pT.rid)
+    x0, xT = np.asarray(p0.x)[rows0], np.asarray(pT.x)[rowsT]
+    a = np.asarray(_pz_per_ensemble(s0, p0, params))[rows0]
+    b = np.asarray(_pz_per_ensemble(sT, pT, params))[rowsT]
     return {
         "drift": np.array([float(np.sqrt(np.mean((y - x) ** 2))) for x, y in zip(a, b)]),
-        "travel": float(np.max(np.abs(np.asarray(pT.x)[..., 2] - x0[..., 2]))) / params.Lz,
+        "travel": float(np.max(np.abs(xT[..., 2] - x0[..., 2]))) / params.Lz,
         "zspread": _zspread(sT.fields, params),
         "pz_scale": _LIVE_QM * float(jnp.sqrt(jnp.mean(grids.ifft(s0.fields[1],
                                                                  params) ** 2))),
@@ -959,8 +960,6 @@ def test_restart_continues_3d_fields_and_trajectories_bitwise():
                 end, pend = jr.simulate_scan(jr.initialize(_g7_ic, params), kgrid, params,
                                              _G6_NBLOCK, _G6_T_SNAP, _G6_T_END, mngr,
                                              save=True, pstate=init_particles(params))
-                ref = (np.asarray(end.fields), np.asarray(pend.x), np.asarray(pend.v),
-                       float(end.t), np.asarray(pend.w))
                 steps = get_saved_steps(d1)
                 mid = steps[len(steps) // 2]
                 state_mid = load_snapshot(mid, d1, params)
@@ -970,8 +969,12 @@ def test_restart_continues_3d_fields_and_trajectories_bitwise():
                     end2, pend2 = jr.simulate_scan(state_mid, kgrid, params, _G6_NBLOCK,
                                                    _G6_T_SNAP, _G6_T_END, mngr2, save=True,
                                                    pstate=pstate_mid)
-                    got = (np.asarray(end2.fields), np.asarray(pend2.x),
-                           np.asarray(pend2.v), float(end2.t), np.asarray(pend2.w))
+            # Match the live order and checkpoint order by particle ID before comparing data.
+            ref_rows, got_rows = matching_particle_rows(pend.rid, pend2.rid)
+            ref = (np.asarray(end.fields), np.asarray(pend.x)[ref_rows], np.asarray(pend.v)[ref_rows],
+                   float(end.t), np.asarray(pend.w)[ref_rows])
+            got = (np.asarray(end2.fields), np.asarray(pend2.x)[got_rows], np.asarray(pend2.v)[got_rows],
+                   float(end2.t), np.asarray(pend2.w)[got_rows])
             print(f"gate 6c [{_ZLABEL[zs]}]: restarted from snapshot {mid} at t = {t_mid} "
                   f"of {ref[3]}")
             c.check(f"[{_ZLABEL[zs]}] the restart lands on the same final time "

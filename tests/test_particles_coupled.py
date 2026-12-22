@@ -47,7 +47,7 @@
 # the gathered samples are fp64 whatever the field precision).
 # Script: `python tests/test_particles_coupled.py`.
 from _rmhd_testing import (bootstrap, checks, fit_order, fresh_params, make_state,
-                           managed_manager, snap_dir)
+                           managed_manager, matching_particle_rows, snap_dir)
 
 bootstrap()
 
@@ -477,9 +477,10 @@ def _live_run(dt):
     stepper, scheme = get_scheme("lsrk33")
     step = jax.jit(run.block_of_steps, static_argnums=(2, 3, 4, 5))
     (sT, pT), _ys = step((s0, p0), kgrid, params, int(round(_LIVE_T / dt)), scheme, stepper)
-    a = _pz_per_ensemble(s0, p0, params)
-    b = _pz_per_ensemble(sT, pT, params)
-    v0, vT = np.asarray(p0.v), np.asarray(pT.v)
+    rows0, rowsT = matching_particle_rows(p0.rid, pT.rid)
+    a = np.asarray(_pz_per_ensemble(s0, p0, params))[rows0]
+    b = np.asarray(_pz_per_ensemble(sT, pT, params))[rowsT]
+    v0, vT = np.asarray(p0.v)[rows0], np.asarray(pT.v)[rowsT]
     return {
         "drift": np.array([float(np.sqrt(np.mean((y - x) ** 2))) for x, y in zip(a, b)]),
         "vsq_rel": np.abs(np.sum(vT ** 2, axis=2) / np.sum(v0 ** 2, axis=2) - 1.0),
@@ -578,8 +579,9 @@ def _adaptive_run(cfl):
     step = jax.jit(run.block_of_steps, static_argnums=(2, 3, 4, 5))
     (sT, pT), ys = step((s0, p0), kgrid, params, nblock, scheme, stepper)
     ts = np.asarray(ys[0])
-    a = _pz_per_ensemble(s0, p0, params)
-    b = _pz_per_ensemble(sT, pT, params)
+    rows0, rowsT = matching_particle_rows(p0.rid, pT.rid)
+    a = np.asarray(_pz_per_ensemble(s0, p0, params))[rows0]
+    b = np.asarray(_pz_per_ensemble(sT, pT, params))[rowsT]
     return {
         "drift": np.array([float(np.sqrt(np.mean((y - x) ** 2))) for x, y in zip(a, b)]),
         "dts": np.diff(np.concatenate([[t0], ts])),
@@ -1114,8 +1116,6 @@ def _restart_case(restart_kwargs):
         end, pend = jr.simulate_scan(make_state(params, ic=_gate6_ic), kgrid, params,
                                      NBLOCK_SCAN, _RESTART_T_SNAP, T_END, mngr, save=True,
                                      pstate=init_particles(params))
-        ref = (np.asarray(end.fields), np.asarray(pend.x), np.asarray(pend.v), float(end.t),
-               np.asarray(pend.w))
         steps = get_saved_steps(d1)
         mid = steps[len(steps) // 2]
         state_mid = load_snapshot(mid, d1, params)
@@ -1129,8 +1129,12 @@ def _restart_case(restart_kwargs):
             end2, pend2 = jr.simulate_scan(state_mid, kgrid, params, NBLOCK_SCAN,
                                            _RESTART_T_SNAP, T_END, mngr2, save=True,
                                            pstate=pstate_mid)
-            got = (np.asarray(end2.fields), np.asarray(pend2.x), np.asarray(pend2.v),
-                   float(end2.t), np.asarray(pend2.w))
+    # Match the live order and checkpoint order by particle ID before comparing data.
+    ref_rows, got_rows = matching_particle_rows(pend.rid, pend2.rid)
+    ref = (np.asarray(end.fields), np.asarray(pend.x)[ref_rows], np.asarray(pend.v)[ref_rows],
+           float(end.t), np.asarray(pend.w)[ref_rows])
+    got = (np.asarray(end2.fields), np.asarray(pend2.x)[got_rows], np.asarray(pend2.v)[got_rows],
+           float(end2.t), np.asarray(pend2.w)[got_rows])
 
     # a snapshot written by a particle-free run: the missing-item policy
     off_params, off_kgrid = config_ctx(_CONFIG_BY_NAME["scan_fixed"][0])

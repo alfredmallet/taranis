@@ -2,7 +2,6 @@
 #
 #This code is adapted from Google Gemini AI output
 
-from functools import partial
 import jax
 import jax.numpy as jnp
 
@@ -32,7 +31,7 @@ def _expand_bits_16(x):
 @jax.jit
 def _compute_morton_codes_3d_32(x, bounds_min, bounds_max):
   """Computes 3D Morton (Z-order) keys for particle positions using 32-bit
-  intigers.
+  integers.
 
   Args:
       x: Particle positions of shape (N, 3).
@@ -59,8 +58,8 @@ def _compute_morton_codes_3d_32(x, bounds_min, bounds_max):
 
 @jax.jit
 def _compute_morton_codes_2d_32(x, bounds_min, bounds_max):
-  """Computes 3D Morton (Z-order) keys for particle positions using 32-bit
-  intigers.
+  """Computes 2D Morton (Z-order) keys for particle positions using 32-bit
+  integers.
 
   Args:
       x: Particle positions of shape (N, 2).
@@ -83,42 +82,43 @@ def _compute_morton_codes_2d_32(x, bounds_min, bounds_max):
   return (yy << 1) | xx
 
 
+def Morton_Z_order_particle_state_2d(particle_state, e, Lx, Ly):
+    # The 2D field gather uses only x and y, even though particles also carry z.
+    return _morton_order_particle_state(
+        particle_state, e, jnp.stack([Lx, Ly]), _compute_morton_codes_2d_32
+    )
+
+
 def Morton_Z_order_particle_state_3d(particle_state, e, Lx, Ly, Lz):
-    #reorder ensemble with index e by Morton Z-order
-    #particle_state is an instance of particle_state
-    #e is the ensemble index to reorder
-    #params is an instance of Parameters
-    bounds_min = jnp.zeros((3,))
-    bounds_max = jnp.stack([Lx, Ly, Lz])
-    #if params.spatial_dimensions == 3:
-    #    bounds_max = jnp.stack([params.Lx, params.Ly, params.Lz])
-    #elif params.spatial_dimensions == 2:
-    #    bounds_max = jnp.stack([params.Lx, params.Ly, max(params.dx,params.dy)])
-    #sorted_x, sorted_v, sorted_w, sorted_rid = [], [], [], []
-    codes = _compute_morton_codes_3d_32(particle_state.x[e,:,:],
-                                       bounds_min, bounds_max)
-    #elif params.ndim == 2:
-    #    bounds_min = jnp.zeros((2,))
-    #    bounds_max = jnp.stack([params.Lx,params.Ly])
-    #    codes = _compute_morton_codes_2d_32((particle_state.x[e,:,:],
-    #                                         bonds_min, bounds_max)
-    # jnp.argsort compiles to a fast GPU radix sort (XLA Sort) for integer keys
+    return _morton_order_particle_state(
+        particle_state, e, jnp.stack([Lx, Ly, Lz]), _compute_morton_codes_3d_32
+    )
+
+
+def _morton_order_particle_state(particle_state, e, lengths, compute_codes):
+    # Wrap only the coordinates used for the keys, matching the periodic field gather.
+    # Permute the original unfolded positions so trajectories stay continuous.
+    positions = particle_state.x[e, :, :lengths.size]
+    wrapped = jnp.mod(positions, lengths)
+    # Roundoff can return the upper boundary, which the gather treats as grid index 0.
+    wrapped = jnp.where(wrapped == lengths, 0.0, wrapped)
+    codes = compute_codes(wrapped, jnp.zeros_like(lengths), lengths)
     sort_idxs = jnp.argsort(codes)
-    particle_state._replace(x=particle_state.x.at[e,:,:].set(particle_state.x[e,sort_idxs,:]))
-    particle_state._replace(v=particle_state.v.at[e,:,:].set(particle_state.v[e,sort_idxs,:]))
-    particle_state._replace(w=particle_state.w.at[e,:,:].set(particle_state.w[e,sort_idxs,:]))
-    particle_state._replace(rid=particle_state.rid.at[e,:,:].set(particle_state.rid[e,sort_idxs,:]))
-    return particle_state #ParticleState(x=jnp.stack(sorted_x), v=jnp.stack(sorted_v),
-                         #w=jnp.stack(sorted_w), rid=jnp.stack(sorted_rid))
+    return particle_state._replace(
+        x=particle_state.x.at[e].set(particle_state.x[e, sort_idxs, :]),
+        v=particle_state.v.at[e].set(particle_state.v[e, sort_idxs, :]),
+        w=particle_state.w.at[e].set(particle_state.w[e, sort_idxs, :]),
+        rid=particle_state.rid.at[e].set(particle_state.rid[e, sort_idxs, :]),
+    )
+
 
 @jax.jit
 def rid_order_particle_state(particle_state):
-    #reorder every ensemble in particle state by id TODO: also sort by rank
-    #for multi-GPU push
-    #Necessary for snapshots and IO
+    """Order each ensemble by originating rank and then rank-local particle ID."""
     xs, vs, ws, rids = [], [], [], []
     for e in range(particle_state.x.shape[0]):
-        sort_idxs = jnp.argsort(particle_state.rid[e,:,1])
+        ranks, ids = particle_state.rid[e].T
+        sort_idxs = jnp.lexsort((ids, ranks))
         xs.append(particle_state.x[e,sort_idxs,:])
         vs.append(particle_state.v[e,sort_idxs,:])
         ws.append(particle_state.w[e,sort_idxs,:])

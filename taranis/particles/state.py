@@ -15,7 +15,7 @@ import numpy as np
 from . import boris
 from .fields import (EPAR_PROJECT_MASK, FIELD_PIECES, NWORK, WORK_PIECES, assemble_stacked,
                      particle_fields, resolve_mask)
-from .reorder import Morton_Z_order_particle_state_3d
+from .reorder import Morton_Z_order_particle_state_2d, Morton_Z_order_particle_state_3d
 
 
 class ParticleState(NamedTuple):
@@ -261,15 +261,16 @@ def push_ensembles(pstate, state, kgrid, params, dt):
                          forcing=any(e["mask"]["ez_forcing"] for e in ensembles))
     xs, vs, ws, bs, currents = [], [], [], [], []
     if params.spatial_dimensions == 3:
-        Lz = params.Lz
+        reorder = Morton_Z_order_particle_state_3d
+        lengths = (params.Lx, params.Ly, params.Lz)
     else:
-        Lz = max(params.dx, params.dy)
+        reorder = Morton_Z_order_particle_state_2d
+        lengths = (params.Lx, params.Ly)
     for e, ens in enumerate(ensembles):
         currents.append((state.t/ens["dt_reorder"]).astype(jnp.int64))
         pstate = jax.lax.cond(currents[e] > pstate.last[e],
-                            Morton_Z_order_particle_state_3d,
-                            lambda pstate, e, Lx, Ly, Lz: pstate,
-                            pstate, e, params.Lx, params.Ly, Lz)
+                            reorder, lambda pstate, e, *lengths: pstate,
+                            pstate, e, *lengths)
         F, ez_on = assemble_stacked(pf, ens["mask"], B0=ens["B0"])
         x, v, dw, b = boris.push_tracked(pstate.x[e], pstate.v[e], F, len(ez_on),
                                          ens["qm"], dt, params, substeps=cfg["substeps"],
