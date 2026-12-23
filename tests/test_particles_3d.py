@@ -377,7 +377,7 @@ def _e2d_live(dt, zs):
     s0 = jr.initialize(_e2d_ic, params)
     p0 = init_particles(params)
     (sT, pT), _ys = _evolve((s0, p0), kgrid, params, int(round(_LIVE_T / dt)))
-    rows0, rowsT = matching_particle_rows(p0.rid, pT.rid)
+    rows0, rowsT = matching_particle_rows(p0.id, pT.id)
     x0, xT = np.asarray(p0.x)[rows0], np.asarray(pT.x)[rowsT]
     a = np.asarray(_pz_per_ensemble(s0, p0, params))[rows0]
     b = np.asarray(_pz_per_ensemble(sT, pT, params))[rowsT]
@@ -970,7 +970,7 @@ def test_restart_continues_3d_fields_and_trajectories_bitwise():
                                                    _G6_T_SNAP, _G6_T_END, mngr2, save=True,
                                                    pstate=pstate_mid)
             # Match the live order and checkpoint order by particle ID before comparing data.
-            ref_rows, got_rows = matching_particle_rows(pend.rid, pend2.rid)
+            ref_rows, got_rows = matching_particle_rows(pend.id, pend2.id)
             ref = (np.asarray(end.fields), np.asarray(pend.x)[ref_rows], np.asarray(pend.v)[ref_rows],
                    float(end.t), np.asarray(pend.w)[ref_rows])
             got = (np.asarray(end2.fields), np.asarray(pend2.x)[got_rows], np.asarray(pend2.v)[got_rows],

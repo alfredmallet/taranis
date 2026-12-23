@@ -22,8 +22,17 @@ the dir is flat. Each backend can restart from either layout.
   hard-errors on None (hand-built states). Any direct `StandardRestore` template must
   include `forcing_scale` as a `(n_ou,)` ShapeDtypeStruct (see
   `tests/test_restart_resharding.py`).
-- `forcing_key`'s dtype comes from `jax.eval_shape(lambda: jax.random.key(0)).dtype`, not
-  a guessed public constant.
+- Restart checkpoints and field dumps store `forcing_key` as the `uint32` words
+  returned by `jax.random.key_data`. The live simulation uses a typed key.
+  With the repository's default PRNG, restoring those words with
+  `jax.random.wrap_key_data` resumes the forcing sequence at the saved draw.
+- Direct Orbax readers should inspect the saved `forcing_key` metadata before
+  building a `StandardRestore` template. For integer words, use the stored shape
+  and dtype with the target sharding. For older snapshots containing a scalar
+  typed key, use the typed-key template and keep the restored key as returned.
+  `load_snapshot` selects the path automatically. The local Orbax 0.11.5
+  round-trip tests exercise integer-word fixtures. An end-to-end restore from
+  an older typed-key file remains unverified in that environment.
 - `t` is float64 at both field precisions (`TARANIS_PRECISION` only sets field dtype; see
   docs/numerics.md "Precision model"). `load_snapshot`/`old_snapshot_repair` restore `t`
   with its STORED dtype first (`snapshot_io._stored_t_dtype`, float32 for pre-precision-plan
@@ -52,10 +61,25 @@ composite (`ocp.args.Composite(default=StandardSave(state), particles=StandardSa
 particles-off run writes (same subtree, same keys, same array metadata and values), not
 byte-for-byte: ocdbt data-file names are hashed per write even between two particles-off
 runs, and the step-level `_CHECKPOINT_METADATA` lists the extra item handler.
-`load_particles(isnap,snap_path,params)` follows the same read rule as
-`load_snapshot`: a bare `StandardCheckpointHandler` (never a `CheckpointManager`) on
-`<step>/particles/`, restored against the `ShapeDtypeStruct` template from
-`particles.state.template(params)`. Missing-item policy: no `<step>/particles/` dir is a
+In 3D, the writer keeps each particle in its owning z slab and sorts by
+ID within that slab. Particle states, restart files and particle analysis dumps
+use an int64 `id` array of shape `(ensembles, slots)`. Each ensemble starts with
+IDs from zero through `n - 1`. The pair `(ensemble, id)` identifies a trajectory
+across migration, sorting and restarts. Padding has `id = -1`.
+The step metadata records `particle_slabs`, `particle_nz` and `particle_Lz`.
+The configured `particles["n"]` counts live particles globally per ensemble.
+
+`load_particles(isnap,snap_path,params)` restores matching layouts directly
+with a bare Orbax handler. The JAX backend shards the particle slot axis
+across the mesh and replicates the reorder counters. MPI processes read
+their own rank directories. When the decomposition changes, each process
+reads overlapping saved slabs in batches of up to 65,536 rows per ensemble
+through TensorStore and assigns live rows by periodic z position. For a
+changed grid, processes split the reads
+and exchange rows by destination. The reader checks record shapes, global
+counts and slab capacity.
+
+Missing-item policy: no `<step>/particles/` dir is a
 hard `FileNotFoundError` naming `init_on_restart` UNLESS `params.particles["init_on_restart"]`
 is set, in which case it prints a notice and returns a fresh `init_particles(params)` —
 restoring a particle-less snapshot into a particles-on run is never a silent re-init. A
@@ -105,3 +129,16 @@ from quiescence) can overshoot a `t_snap` target or `t_end` by a whole step — 
 final time is ">= t_end", not exact — never assume exact snapshot counts or end times in
 tests or postprocessing. The snapshot target advances every outer iteration regardless of
 `save`, so `simulate(..., save=False)` terminates normally.
+
+With adaptive stepping and `cfl_every > 1`, the drivers write restart checkpoints
+only at CFL block boundaries, including the final checkpoint. A restart therefore
+begins with a fresh CFL calculation. Field and particle streams can still write
+after any full step within a block. Each stream broadcasts its own next index
+from rank 0 when resuming with a different MPI rank count.
+
+With analysis streams or distributed particles, `simulate_scan` batches up to
+`nblock` solver steps per compiled call. The scan stops advancing at the first
+output deadline or frozen CFL block boundary. Exchanges still run after each
+particle drift. Each batch retains per-step moments and only the last step's
+particle field samples. The particle dump's `field_t` identifies the frozen
+fields used for that step.

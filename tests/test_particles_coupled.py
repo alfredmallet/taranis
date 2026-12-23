@@ -477,7 +477,7 @@ def _live_run(dt):
     stepper, scheme = get_scheme("lsrk33")
     step = jax.jit(run.block_of_steps, static_argnums=(2, 3, 4, 5))
     (sT, pT), _ys = step((s0, p0), kgrid, params, int(round(_LIVE_T / dt)), scheme, stepper)
-    rows0, rowsT = matching_particle_rows(p0.rid, pT.rid)
+    rows0, rowsT = matching_particle_rows(p0.id, pT.id)
     a = np.asarray(_pz_per_ensemble(s0, p0, params))[rows0]
     b = np.asarray(_pz_per_ensemble(sT, pT, params))[rowsT]
     v0, vT = np.asarray(p0.v)[rows0], np.asarray(pT.v)[rowsT]
@@ -579,7 +579,7 @@ def _adaptive_run(cfl):
     step = jax.jit(run.block_of_steps, static_argnums=(2, 3, 4, 5))
     (sT, pT), ys = step((s0, p0), kgrid, params, nblock, scheme, stepper)
     ts = np.asarray(ys[0])
-    rows0, rowsT = matching_particle_rows(p0.rid, pT.rid)
+    rows0, rowsT = matching_particle_rows(p0.id, pT.id)
     a = np.asarray(_pz_per_ensemble(s0, p0, params))[rows0]
     b = np.asarray(_pz_per_ensemble(sT, pT, params))[rowsT]
     return {
@@ -1130,7 +1130,7 @@ def _restart_case(restart_kwargs):
                                            _RESTART_T_SNAP, T_END, mngr2, save=True,
                                            pstate=pstate_mid)
     # Match the live order and checkpoint order by particle ID before comparing data.
-    ref_rows, got_rows = matching_particle_rows(pend.rid, pend2.rid)
+    ref_rows, got_rows = matching_particle_rows(pend.id, pend2.id)
     ref = (np.asarray(end.fields), np.asarray(pend.x)[ref_rows], np.asarray(pend.v)[ref_rows],
            float(end.t), np.asarray(pend.w)[ref_rows])
     got = (np.asarray(end2.fields), np.asarray(pend2.x)[got_rows], np.asarray(pend2.v)[got_rows],

@@ -268,13 +268,10 @@ class Parameters():
                 raise ValueError(f"comm_backend='jax': nz={self.nz} must be divisible by the "
                                  f"global device count {ndev}")
         if self.particles is not None:
-            if self.eqtype != "RMHD" or self.size != 1 or self.comm_backend == "jax":
-                raise ValueError(f"test particles require eqtype='RMHD', a single process and "
-                                 f"a non-sharded backend (the gather needs the whole z domain "
-                                 f"on this rank), got eqtype={self.eqtype!r}, "
-                                 f"size={self.size}, comm_backend={self.comm_backend!r}; "
-                                 f"z-decomposed particles are unimplemented "
-                                 f"(plans/TESTPART_PLAN.md §4)")
+            if self.eqtype != "RMHD":
+                raise ValueError("test particles require eqtype='RMHD'")
+            if self.size > 1 and self.spatial_dimensions != 3:
+                raise ValueError("distributed particles need a 3D z decomposition")
             if self.spatial_dimensions == 3:
                 bad = sorted({e["B0"] for e in self.particles["ensembles"] if e["B0"] != 1.0})
                 if bad:

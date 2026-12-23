@@ -346,15 +346,19 @@ def test_init_particles_template_and_moments():
                    + [np.mean(np.asarray(ps_w.w)[:, :, i], axis=1) for i in range(NWORK)],
                    axis=1)
     with checks() as c:
-        c.check("ParticleState leaves are (n_ens, n, 3) float64 at every precision",
+        c.check("Particle positions and velocities are (n_ens, n, 3) float64 at every precision",
                 ps.x.shape == (2, 4096, 3) and ps.x.dtype == jnp.float64
                 and ps.v.dtype == jnp.float64, f"{ps.x.shape} {ps.x.dtype} {ps.v.dtype}")
         c.check(f"w is (n_ens, n, NWORK={NWORK}) float64 and starts at exactly zero "
                 f"(pieces {WORK_PIECES})",
                 ps.w.shape == (2, 4096, NWORK) and ps.w.dtype == jnp.float64
                 and np.all(w == 0.0), f"{ps.w.shape} {ps.w.dtype}")
+        c.check("each ensemble starts with one scalar int64 ID per particle",
+                ps.id.dtype == jnp.int64 and ps.id.shape == (2, 4096)
+                and np.array_equal(ps.id, np.broadcast_to(np.arange(4096), (2, 4096))))
         c.check("template matches init_particles' shapes/dtypes (the restore tree)",
                 tm.x.shape == ps.x.shape and tm.v.shape == ps.v.shape
+                and tm.id.shape == ps.id.shape and tm.id.dtype == ps.id.dtype
                 and tm.w.shape == ps.w.shape and tm.x.dtype == jnp.float64
                 and tm.w.dtype == jnp.float64 and isinstance(tm, ParticleState))
         c.check("positions uniform over [0,Lx) x [0,Ly), z = 0 in 2D",

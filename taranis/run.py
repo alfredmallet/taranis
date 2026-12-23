@@ -5,13 +5,16 @@ import numpy as np
 from functools import partial
 from jax.sharding import PartitionSpec as P
 from .timestepping import get_scheme, stage_exp_ops
-from .snapshot_io import save_snapshot, get_saved_steps
+from .snapshot_io import save_snapshot, get_saved_steps, checkpoint_state
 from time import perf_counter
 from .physics import equation_registry, construct_rhs
 from .physics.shared_physics import ou_update
-from .particles.state import MOMENTS, push_ensembles
+from .particles.state import MOMENTS, NMOM, push_ensembles
 from .types import SimulationState
 from .grids import fft, local_z_coords, dealias_mask
+from .analysis_io import OutputStream
+from .particles import slabs
+from .particles.state import partition_specs
 from . import comms
 from . import _precision
 
@@ -114,7 +117,7 @@ def _fixed_dt(params):
     # the frozen dt of the plain (non-cfl-block) step scan, or None when dt is adaptive
     return None if params.adaptive_timestep else params.dt
 
-def _step(carry,kgrid,params,rhs,set_timestep,scheme,stepper,dt_override=None,exp_ops=None):
+def _step(carry,kgrid,params,rhs,set_timestep,scheme,stepper,dt_override=None,exp_ops=None, samples=False):
     # One full timestep on the run carry (state, aux), aux being the ParticleState when
     # particles are on and None off (a leafless pytree: scan/while_loop/donation ignore it).
     # Returns (carry, ys) with ys = (post-step t, per-ensemble moments) on, None off.
@@ -124,6 +127,10 @@ def _step(carry,kgrid,params,rhs,set_timestep,scheme,stepper,dt_override=None,ex
     if params.forcing:
         new_state = _advance_forcing(new_state, state.t, kgrid, params)
     if params.particles is not None:
+        if samples:
+            aux, mom, electric, magnetic = push_ensembles(
+                aux, state, kgrid, params, new_state.t - state.t, samples=True)
+            return (new_state, aux), (new_state.t, mom, electric, magnetic)
         aux,mom = _advance_particles(aux, state, new_state, kgrid, params)
         return (new_state,aux), (new_state.t, mom)
     return (new_state,aux), None
@@ -234,7 +241,143 @@ def _check_pstate(params,pstate):
     if params.particles is None and pstate is not None:
         raise ValueError("pstate was passed but params.particles is None (particles are off).")
 
-def simulate_scan(state,kgrid,params,nblock,t_snap,t_end,mngr,schemestr='lsrk33',save=True,print_every=1,pstate=None):
+def _simulate_outputs(state, kgrid, params, t_snap, t_end, mngr, schemestr, save,
+                      print_every, pstate, field_mngr, t_field, particle_mngr,
+                      t_particle, last_dt, nblock=None):
+    """Step at solver boundaries when independent output or slab ownership is active."""
+    from .grids import kgrid_specs
+    start = perf_counter()
+    _check_pstate(params, pstate)
+    _reject_overrides(kgrid)
+    streams = []
+    roots = {os.path.realpath(mngr.directory)}
+    for manager, period in ((field_mngr, t_field), (particle_mngr, t_particle)):
+        if (manager is None) != (period is None):
+            raise ValueError("each analysis stream requires both a manager and its interval")
+        if manager is not None:
+            root = os.path.realpath(manager.directory)
+            if root in roots:
+                raise ValueError("restart, field and particle streams require independent directories")
+            roots.add(root)
+        streams.append(OutputStream(manager, period, float(state.t), params) if manager is not None and save else None)
+    fields, particles = streams
+    if particle_mngr is not None and pstate is None:
+        raise ValueError("a particle output manager requires particles")
+    state = _refresh_forcing_scale(state, kgrid, params)
+    recipe = equation_registry[params.eqtype]
+    rhs = construct_rhs(recipe)
+    stepper, scheme = get_scheme(schemestr)
+    freeze = _use_cfl_blocks(params)
+    batch_size = nblock if nblock is not None else 32
+    if batch_size < 1:
+        raise ValueError("nblock must be positive")
+    if freeze:
+        batch_size = min(batch_size, params.cfl_every)
+    record = nblock is not None and pstate is not None and save
+
+    def advance(state, kg, ps, dt, deadline, limit):
+        # A batch never crosses a frozen-dt boundary. Keep only the last E/B
+        # samples in the carry, regardless of the number of steps in the scan.
+        shared_dt = dt if freeze else _fixed_dt(params)
+        ops = None if shared_dt is None else _hoisted_exp_ops(kg, params, scheme, stepper, shared_dt)
+        samples = (jnp.zeros_like(ps.x), jnp.zeros_like(ps.x)) if particles else None
+        empty = (state.t, jnp.zeros((params.n_ens, NMOM), jnp.float64)) if record else None
+
+        def take_step(carry):
+            old, aux, _, _, count, _ = carry
+            (new, aux), ys = _step((old, aux), kg, params, rhs, recipe.set_timestep_func,
+                                   scheme, stepper, dt if freeze else None, ops,
+                                   samples=particles is not None)
+            valid = jnp.isfinite(new.t) & (new.t > old.t)
+            latest = ys[2:] if particles else None
+            return (new, aux, latest, old.t, count + 1, valid), ys[:2] if record else None
+
+        def body(carry, _):
+            current, _, _, _, count, valid = carry
+            active = valid & (count < limit) & ((count == 0) | (current.t < deadline))
+            return jax.lax.cond(active, take_step, lambda c: (c, empty), carry)
+
+        initial = (state, ps, samples, state.t, jnp.int32(0), jnp.bool_(True))
+        return jax.lax.scan(body, initial, None, batch_size)
+
+    def sample(state, kg, ps):
+        return push_ensembles(ps, state, kg, params, 0., samples=True, initial=True)[2:]
+    def timestep(state, kg):
+        return _block_dt(state, kg, params)
+    if params.comm_backend == "jax":
+        a = P(None, comms.Z_AXIS)
+        ps_spec = None if pstate is None else partition_specs()
+        inputs = (comms.state_specs(), kgrid_specs(kgrid), ps_spec)
+        result = (comms.state_specs(), ps_spec, (a, a) if particles else None, P(), P(), P())
+        outputs = (result, (P(), P()) if record else None)
+        advance = comms._shard_map(advance, inputs + (P(), P(), P()), outputs)
+        if particles:
+            sample = comms._shard_map(sample, inputs, (a, a))
+        timestep = comms.shard_call(timestep, params, kgrid, out_specs=P())
+    advance = jax.jit(advance, donate_argnums=(0, 2))
+    timestep = jax.jit(timestep)
+    t = float(state.t)
+    field_t = t
+    step = 0
+    snap = max(get_saved_steps(mngr.directory), default=-1) + 1
+    if params.size > 1:
+        snap = params.comm.bcast(snap, root=0)
+    last_snapshot = t
+    electric, magnetic = jax.jit(sample)(state, kgrid, pstate) if particles else (None, None)
+    if nblock and pstate is not None and save and (params.comm_backend != "jax" or params.rank == 0):
+        _truncate_moments(mngr.directory, t)
+    while True:
+        # Restarting always computes a fresh CFL timestep.
+        boundary = not freeze or step % params.cfl_every == 0
+        final = boundary and t >= t_end
+        timing = dict(t=t, dt=float(last_dt or 0), dt_valid=last_dt is not None)
+        if save and boundary and (step == 0 or final or t >= last_snapshot + t_snap):
+            save_snapshot(snap, state, mngr, params, pstate, timing=timing)
+            mngr.wait_until_finished()
+            snap += 1
+            last_snapshot = t
+        meta = dict(timing, nx=params.nx, ny=params.ny, nz=params.nz, Lx=params.Lx,
+                    Ly=params.Ly, Lz=getattr(params, "Lz", None), spatial_dimensions=params.spatial_dimensions,
+                    eqtype=params.eqtype, z_spectral=params.z_spectral)
+        if fields and fields.due(t, final):
+            fields.write(checkpoint_state(state), meta)
+        if particles and particles.due(t, final):
+            payload = dict(x=pstate.x, v=pstate.v, w=pstate.w, id=pstate.id, E=electric, B=magnetic)
+            particles.write(payload, dict(meta, field_t=field_t, initial_sample=step == 0,
+                                          n=params.particles["n"], invalid_id=-1))
+        if final:
+            break
+        if boundary:
+            dt = timestep(state, kgrid) if freeze else 0.
+        # A restart or end target inside a CFL block becomes due at its end.
+        limit = params.cfl_every - step % params.cfl_every if freeze else batch_size
+        deadline = min((stream.deadline for stream in streams if stream), default=np.inf)
+        if not freeze:
+            deadline = min(deadline, t_end, last_snapshot + t_snap if save else np.inf)
+        result, ys = advance(state, kgrid, pstate, dt, np.float64(deadline), np.int32(limit))
+        state, pstate, samples, previous, count, valid = result
+        t, field_t, count, valid = jax.device_get((state.t, previous, count, valid))
+        t, field_t, count = float(t), float(field_t), int(count)
+        last_dt = t - field_t
+        if not valid:
+            raise ValueError("simulation time did not advance by a positive finite step")
+        if particles:
+            electric, magnetic = samples
+        if record and (params.comm_backend != "jax" or params.rank == 0):
+            _append_moments(mngr.directory, tuple(y[:count] for y in ys))
+        step += count
+        period = (nblock or 1) * (print_every or 0)
+        if params.rank == 0 and period and step // period != (step - count) // period:
+            print(t)
+    _finish(state, params, start)
+    return state if pstate is None else (state, pstate)
+
+
+def simulate_scan(state,kgrid,params,nblock,t_snap,t_end,mngr,schemestr='lsrk33',save=True,print_every=1,pstate=None, *,
+             field_mngr=None, t_field=None, particle_mngr=None, t_particle=None, last_dt=None):
+    if any(x is not None for x in (field_mngr, t_field, particle_mngr, t_particle, last_dt)) or slabs.distributed(params):
+        return _simulate_outputs(state, kgrid, params, t_snap, t_end, mngr, schemestr, save,
+                                 print_every, pstate, field_mngr, t_field, particle_mngr, t_particle, last_dt, nblock)
     # this simulates repeated fixed number of timesteps
     # for automatic differentiation sometime in the future
     # we should set nblock using the helper function estimate_good_nblock
@@ -283,7 +426,11 @@ def simulate_scan(state,kgrid,params,nblock,t_snap,t_end,mngr,schemestr='lsrk33'
     state = _finish(state,params,t_start)
     return state if params.particles is None else (state,pstate)
 
-def simulate(initial_state,kgrid,params,t_snap,t_end,mngr,schemestr='lsrk33',save=True,print_every=1,pstate=None):
+def simulate(initial_state,kgrid,params,t_snap,t_end,mngr,schemestr='lsrk33',save=True,print_every=1,pstate=None, *,
+             field_mngr=None, t_field=None, particle_mngr=None, t_particle=None, last_dt=None):
+    if any(x is not None for x in (field_mngr, t_field, particle_mngr, t_particle, last_dt)) or slabs.distributed(params):
+        return _simulate_outputs(initial_state, kgrid, params, t_snap, t_end, mngr, schemestr, save,
+                                 print_every, pstate, field_mngr, t_field, particle_mngr, t_particle, last_dt)
     t_start = perf_counter()
     stepper,scheme = get_scheme(schemestr)
     _check_pstate(params,pstate)

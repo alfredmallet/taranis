@@ -89,6 +89,10 @@ def _write_raw_step(snap_path, step, tree, rank=None):
     base = snap_path if rank is None else os.path.join(snap_path, str(rank))
     step_dir = os.path.join(base, str(step))
     item_dir = epath.Path(os.path.join(step_dir, _ITEM))
+    # Orbax 0.11.5 converts keys through NumPy when constructing these raw
+    # fixtures. Newer test environments still exercise legacy typed-key files.
+    if ocp.__version__ == "0.11.5" and hasattr(tree, "forcing_key"):
+        tree = sn.checkpoint_state(tree)
     handler = ocp.StandardCheckpointHandler()
     try:
         handler.save(item_dir, args=ocp.args.StandardSave(tree))
@@ -162,6 +166,8 @@ def test_save_load_bitwise_roundtrip():
             c.check("forcing_key comes back as a typed PRNG key with identical key data",
                     _is_key(back.forcing_key)
                     and np.array_equal(_kd(back.forcing_key), want["key_data"]))
+            np.testing.assert_array_equal(jax.random.bits(back.forcing_key, (8,)),
+                                          jax.random.bits(state.forcing_key, (8,)))
 
 
 def test_reads_never_construct_a_manager():

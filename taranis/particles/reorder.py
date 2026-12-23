@@ -108,20 +108,16 @@ def _morton_order_particle_state(particle_state, e, lengths, compute_codes):
         x=particle_state.x.at[e].set(particle_state.x[e, sort_idxs, :]),
         v=particle_state.v.at[e].set(particle_state.v[e, sort_idxs, :]),
         w=particle_state.w.at[e].set(particle_state.w[e, sort_idxs, :]),
-        rid=particle_state.rid.at[e].set(particle_state.rid[e, sort_idxs, :]),
+        id=particle_state.id.at[e].set(particle_state.id[e, sort_idxs]),
     )
 
 
 @jax.jit
-def rid_order_particle_state(particle_state):
-    """Order each ensemble by originating rank and then rank-local particle ID."""
-    xs, vs, ws, rids = [], [], [], []
-    for e in range(particle_state.x.shape[0]):
-        ranks, ids = particle_state.rid[e].T
-        sort_idxs = jnp.lexsort((ids, ranks))
-        xs.append(particle_state.x[e,sort_idxs,:])
-        vs.append(particle_state.v[e,sort_idxs,:])
-        ws.append(particle_state.w[e,sort_idxs,:])
-        rids.append(particle_state.rid[e,sort_idxs,:])
-    return particle_state._replace(x=jnp.stack(xs), v=jnp.stack(vs),
-                                   w=jnp.stack(ws), rid=jnp.stack(rids))
+def id_order_particle_state(particle_state):
+    """Sort each ensemble by global particle ID within the current slab."""
+    order = jnp.argsort(particle_state.id, axis=1)
+    rows = jnp.arange(order.shape[0])[:, None], order
+    return particle_state._replace(
+        x=particle_state.x[rows], v=particle_state.v[rows],
+        w=particle_state.w[rows], id=particle_state.id[rows],
+    )

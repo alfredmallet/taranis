@@ -120,16 +120,21 @@ _drift = jax.vmap(drift, in_axes=(0, 0, None))
 _project = jax.vmap(project_perp, in_axes=(0, 0))
 
 
+def effective_fields(s, nez, project):
+    E = jnp.stack([s[:, 0], s[:, 1], jnp.sum(s[:, 2:2 + nez], axis=1)], axis=1)
+    B = s[:, -3:]
+    if project:
+        E = _project(E, B)
+    return E, B
+
+
 def _kick_tracked(v, s, nez, qm, dt, dw, project=False, kick_corr=False):
     # one half-kick from a single field sample s (N, 2+nez+3): E = (s0, s1, sum of the nez
     # E_z pieces), B = the last three columns. With `project` (static) the E sample is
     # replaced by its component perpendicular to B before the kick, and the work columns
     # credit the projected components, so the closure identity still holds exactly.
     # Returns the new v and dw with this half-kick's per-piece work added.
-    E = jnp.stack([s[:, 0], s[:, 1], jnp.sum(s[:, 2:2 + nez], axis=1)], axis=1)
-    B = s[:, -3:]
-    if project:
-        E = _project(E, B)
+    E, B = effective_fields(s, nez, project)
     if kick_corr:
         vn = _kick_corr(v, E, B, qm, dt)
     else:
@@ -142,7 +147,7 @@ def _kick_tracked(v, s, nez, qm, dt, dw, project=False, kick_corr=False):
 
 
 def push_tracked(x, v, F, nez, qm, dt, params, substeps=1, gather=interp.gather,
-                 project=False, kick_corr=False):
+                 project=False, kick_corr=False, return_sample=False):
     # advance particles (x, v) both (N,3) float64 by dt in the stacked field array F
     # (fields.assemble_stacked's layout: E_perp, nez E_z pieces, B; frozen over the call),
     # with ONE gather per half-kick. substeps (static) splits dt into equal pieces.
@@ -160,14 +165,15 @@ def push_tracked(x, v, F, nez, qm, dt, params, substeps=1, gather=interp.gather,
         f"projection mixes the pieces, so their work could not be attributed separately")
     h = dt / substeps
     dw = jnp.zeros((x.shape[0], 1 + nez), dtype=jnp.float64)
+    s = gather(F, x, params)
     for _ in range(substeps):
-        v, dw = _kick_tracked(v, gather(F, x, params), nez, qm, 0.5 * h, dw,
+        v, dw = _kick_tracked(v, s, nez, qm, 0.5 * h, dw,
                               project=project, kick_corr=kick_corr)
         x = _drift(x, v, h)
         s = gather(F, x, params)
         v, dw = _kick_tracked(v, s, nez, qm, 0.5 * h, dw, project=project,
                               kick_corr=kick_corr)
-    return x, v, dw, s[:, -3:]
+    return x, v, dw, s if return_sample else s[:, -3:]
 
 
 def push(x, v, E3, B3, qm, dt, params, substeps=1, gather=interp.gather,

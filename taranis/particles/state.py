@@ -2,7 +2,7 @@
 #
 # ParticleState rides NEXT TO SimulationState as a run.py carry tuple; it is fp64 at every
 # TARANIS_PRECISION and its positions are UNFOLDED (interp.gather folds them mod L). 2D and
-# 3D both run, single-process: the whole z domain must be on this rank.
+# 3D both run. Distributed 3D carries use padded, slab-local particle slots.
 #
 # Besides x and v it carries w, the per-field-piece work accumulator the pusher credits
 # (boris.push_tracked), so the heating attribution is measured rather than inferred.
@@ -12,18 +12,23 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import boris
+from .. import comms
+from . import boris, interp, slabs
 from .fields import (EPAR_PROJECT_MASK, FIELD_PIECES, NWORK, WORK_PIECES, assemble_stacked,
                      particle_fields, resolve_mask)
 from .reorder import Morton_Z_order_particle_state_2d, Morton_Z_order_particle_state_3d
 
 
 class ParticleState(NamedTuple):
-    x: jnp.ndarray   # (n_ens, n, 3) float64, unfolded positions
-    v: jnp.ndarray   # (n_ens, n, 3) float64
-    w: jnp.ndarray   # (n_ens, n, NWORK) float64, cumulative work per unit mass since init,
+    # slots counts allocated rows per ensemble, including unused rows (id == -1).
+    # For n global particles and S z slabs, each slab has min(n, 32 + 2*ceil(n/S))
+    # slots (slabs.slab_capacity). Serial has n. MPI sees one slab per rank,
+    # while global JAX arrays span all S slabs and each device holds one slab.
+    x: jnp.ndarray   # (n_ens, slots, 3) float64, unfolded positions
+    v: jnp.ndarray   # (n_ens, slots, 3) float64
+    w: jnp.ndarray   # (n_ens, slots, NWORK) float64, cumulative work per unit mass since init,
                      # split by WORK_PIECES; a piece off in the mask stays exactly 0
-    rid: jnp.ndarray # (n_ens, n, 2) int64, rank and rank-unique ID
+    id: jnp.ndarray  # (n_ens, slots) int64, global within each ensemble, -1 for padding
     last: jnp.ndarray # (n_ens,) int64, last push step int(state.t/dt_reorder)
 
 
@@ -33,7 +38,7 @@ MOMENTS = (("vperp2", "vz2", "vz", "vperpB2", "vparB2", "mu", "mu2")
 NMOM = len(MOMENTS)
 
 
-def moments(pstate, bsample):
+def moments(pstate, bsample, params=None):
     """Per-ensemble means of v_x^2+v_y^2, v_z^2, v_z, the LOCAL-B perpendicular and
     parallel energies v_perpB^2 and v_parB^2, the magnetic moment per unit mass
     mu = v_perpB^2/(2|B|) and its square, and the per-piece work -> (n_ens, NMOM) float64.
@@ -46,14 +51,19 @@ def moments(pstate, bsample):
     vparb2 = jnp.sum(v * b, axis=2) ** 2 / bsq
     vperpb2 = jnp.sum(v * v, axis=2) - vparb2
     mu = vperpb2 / (2.0 * jnp.sqrt(bsq))
-    return jnp.stack([jnp.mean(v[:, :, 0] ** 2 + v[:, :, 1] ** 2, axis=1),
-                      jnp.mean(v[:, :, 2] ** 2, axis=1),
-                      jnp.mean(v[:, :, 2], axis=1),
-                      jnp.mean(vperpb2, axis=1),
-                      jnp.mean(vparb2, axis=1),
-                      jnp.mean(mu, axis=1),
-                      jnp.mean(mu ** 2, axis=1)]
-                     + [jnp.mean(pstate.w[:, :, i].astype(jnp.float64), axis=1)
+    def mean(values):
+        if params is None or not slabs.distributed(params):
+            return jnp.mean(values, axis=1)
+        live = pstate.id >= 0
+        return comms.allreduce_sum(jnp.sum(jnp.where(live, values, 0), axis=1), params) / params.particles["n"]
+    return jnp.stack([mean(v[:, :, 0] ** 2 + v[:, :, 1] ** 2),
+                      mean(v[:, :, 2] ** 2),
+                      mean(v[:, :, 2]),
+                      mean(vperpb2),
+                      mean(vparb2),
+                      mean(mu),
+                      mean(mu ** 2)]
+                     + [mean(pstate.w[:, :, i].astype(jnp.float64))
                         for i in range(NWORK)], axis=1)
 
 
@@ -206,51 +216,91 @@ def _normalize_init(init, where):
 # initialization and pushing #
 ##############################
 
+def _draw_particles(params, init, key, n, slab, nslabs):
+    """Draw n live particles uniformly within one z slab."""
+    dims = params.spatial_dimensions
+    kx, kv = jax.random.split(key)
+    # 2D draws two coordinates, not three: the z column is exactly 0 and the stream
+    # stays what it was
+    u = jax.random.uniform(kx, (n, dims), dtype=jnp.float64)
+    z = (u[:, 2] + slab) * (params.Lz / nslabs) if dims == 3 else jnp.zeros((n,), dtype=jnp.float64)
+    x = jnp.stack([u[:, 0] * params.Lx, u[:, 1] * params.Ly, z], axis=1)
+    if init["kind"] == "maxwellian":
+        # vth is the 1-D thermal speed: each component ~ N(0, vth^2)
+        v = init["vth"] * jax.random.normal(kv, (n, 3), dtype=jnp.float64)
+    else:
+        theta = jax.random.uniform(kv, (n,), dtype=jnp.float64, maxval=2.0 * jnp.pi)
+        v = jnp.stack([init["vperp"] * jnp.cos(theta),
+                       init["vperp"] * jnp.sin(theta),
+                       jnp.full((n,), init["vz"], dtype=jnp.float64)], axis=1)
+    return x, v
+
+
 def init_particles(params):
-    """Fresh ParticleState from params.particles["seed"]. The ONLY use of the particle RNG
-    stream: positions uniform over the box (z = 0 in 2D), velocities per ensemble init."""
+    """Generate only this process's slabs, with globally unique IDs per ensemble."""
     cfg = params.particles
     n = cfg["n"]
-    dims = params.spatial_dimensions
+    nslabs = slabs.count(params) if slabs.distributed(params) else 1
+    capacity = slabs.slab_capacity(params) if nslabs > 1 else n
+    local_count = nslabs // params.size
+    first = params.rank * local_count
     key = jax.random.key(cfg["seed"])
-    xs, vs, rids, lasts = [], [], [], []
+    xs, vs, ids = [], [], []
     for e, ens in enumerate(cfg["ensembles"]):
-        kx, kv = jax.random.split(jax.random.fold_in(key, e))
-        # 2D draws two coordinates, not three: the z column is exactly 0 and the stream
-        # stays what it was
-        u = jax.random.uniform(kx, (n, dims), dtype=jnp.float64)
-        z = u[:, 2] * params.Lz if dims == 3 else jnp.zeros((n,), dtype=jnp.float64)
-        xs.append(jnp.stack([u[:, 0] * params.Lx, u[:, 1] * params.Ly, z], axis=1))
-        init = ens["init"]
-        if init["kind"] == "maxwellian":
-            # vth is the 1-D thermal speed: each component ~ N(0, vth^2)
-            vs.append(init["vth"] * jax.random.normal(kv, (n, 3), dtype=jnp.float64))
+        ensemble_key = jax.random.fold_in(key, e)
+        # Uniform independent positions imply multinomial slab counts. Reproduce
+        # only this small table on every rank so ID ranges need no communication.
+        if nslabs > 1:
+            rng = np.random.default_rng([cfg["seed"] % (1 << 64), e])
+            counts = rng.multinomial(n, np.full(nslabs, 1.0 / nslabs))
+            if counts.max() > capacity:
+                raise ValueError(f"particle slab capacity {capacity}, required {counts.max()}")
         else:
-            theta = jax.random.uniform(kv, (n,), dtype=jnp.float64, maxval=2.0 * jnp.pi)
-            vs.append(jnp.stack([init["vperp"] * jnp.cos(theta),
-                                 init["vperp"] * jnp.sin(theta),
-                                 jnp.full((n,), init["vz"], dtype=jnp.float64)], axis=1))
-        #always reorder on first step
-        lasts.append(-1)
-        #explictly set rank to 0 for now
-        rids.append(jnp.stack([jnp.zeros(n, dtype=jnp.int64),
-                               jnp.arange(0,n,dtype=jnp.int64)], axis=1))
-    zeros = jnp.zeros((len(cfg["ensembles"]), n, NWORK), dtype=jnp.float64)
-    return ParticleState(x=jnp.stack(xs), v=jnp.stack(vs), w=zeros,
-                         rid=jnp.stack(rids), last=jnp.stack(lasts))
+            counts = [n]
+        start = int(sum(counts[:first]))
+        local_x, local_v, local_ids = [], [], []
+        for slab in range(first, first + local_count):
+            live = int(counts[slab])
+            # Preserve the original random stream for single-slab runs.
+            slab_key = jax.random.fold_in(ensemble_key, slab) if nslabs > 1 else ensemble_key
+            x, v = _draw_particles(params, ens["init"], slab_key, live, slab, nslabs)
+            pad = capacity - live
+            local_x.append(jnp.pad(x, ((0, pad), (0, 0))) if pad else x)
+            local_v.append(jnp.pad(v, ((0, pad), (0, 0))) if pad else v)
+            indices = jnp.arange(start, start + live, dtype=jnp.int64)
+            local_ids.append(jnp.pad(indices, (0, pad), constant_values=-1) if pad else indices)
+            start += live
+        xs.append(jnp.concatenate(local_x))
+        vs.append(jnp.concatenate(local_v))
+        ids.append(jnp.concatenate(local_ids))
+
+    work = jnp.zeros((params.n_ens, local_count * capacity, NWORK), dtype=jnp.float64)
+    last = jnp.full((params.n_ens,), -1, dtype=jnp.int64)  # reorder on first step
+    arrays = (jnp.stack(xs), jnp.stack(vs), work, jnp.stack(ids))
+    if params.comm_backend == "jax":
+        arrays = tuple(comms.to_global(a, params, 1) for a in arrays)
+        last = comms.to_global(last, params)
+    return ParticleState(*arrays, last)
 
 
-def template(params):
-    """ParticleState of ShapeDtypeStructs, for checkpoint restores."""
-    n = params.particles["n"]
+def partition_specs():
+    """Particle slots follow the z mesh. Reorder counters are replicated."""
+    from jax.sharding import PartitionSpec as P
+    slots = P(None, comms.Z_AXIS)
+    return ParticleState(slots, slots, slots, slots, P())
+
+
+def template(params, *, capacity=None):
+    """Checkpoint shapes for a dense ensemble or a padded slab."""
+    n = params.particles["n"] if capacity is None else capacity
     like = jax.ShapeDtypeStruct((params.n_ens, n, 3), jnp.float64)
     return ParticleState(x=like, v=like,
                          w=jax.ShapeDtypeStruct((params.n_ens, n, NWORK), jnp.float64),
-                         rid=jax.ShapeDtypeStruct((params.n_ens, n, 2), jnp.int64),
+                         id=jax.ShapeDtypeStruct((params.n_ens, n), jnp.int64),
                          last=jax.ShapeDtypeStruct((params.n_ens,), jnp.int64))
 
 
-def push_ensembles(pstate, state, kgrid, params, dt):
+def push_ensembles(pstate, state, kgrid, params, dt, *, samples=False, initial=False):
     """Advance every ensemble by dt in the fields of `state` (frozen over the step) and
     return (new pstate, moments). One field assembly per ensemble from one shared PFields;
     the mask and work-piece loops are static python."""
@@ -259,7 +309,7 @@ def push_ensembles(pstate, state, kgrid, params, dt):
     pf = particle_fields(state, kgrid, params,
                          resistive=any(e["mask"]["ez_resistive"] for e in ensembles),
                          forcing=any(e["mask"]["ez_forcing"] for e in ensembles))
-    xs, vs, ws, bs, currents = [], [], [], [], []
+    xs, vs, ws, ids, es, bs, currents = [], [], [], [], [], [], []
     if params.spatial_dimensions == 3:
         reorder = Morton_Z_order_particle_state_3d
         lengths = (params.Lx, params.Ly, params.Lz)
@@ -268,22 +318,48 @@ def push_ensembles(pstate, state, kgrid, params, dt):
         lengths = (params.Lx, params.Ly)
     for e, ens in enumerate(ensembles):
         currents.append((state.t/ens["dt_reorder"]).astype(jnp.int64))
-        pstate = jax.lax.cond(currents[e] > pstate.last[e],
+        pstate = jax.lax.cond((currents[e] > pstate.last[e]) & (not initial),
                             reorder, lambda pstate, e, *lengths: pstate,
                             pstate, e, *lengths)
         F, ez_on = assemble_stacked(pf, ens["mask"], B0=ens["B0"])
-        x, v, dw, b = boris.push_tracked(pstate.x[e], pstate.v[e], F, len(ez_on),
-                                         ens["qm"], dt, params, substeps=cfg["substeps"],
-                                         project=ens["epar_project"])
-        # dw's columns are (E_perp, the ez pieces this ensemble sees); scatter them into
-        # the fixed WORK_PIECES slots, leaving the pieces it does not see at zero
-        cols = [jnp.zeros_like(dw[:, 0])] * NWORK
-        for j, name in enumerate(("eperp",) + ez_on):
-            cols[WORK_PIECES.index(name)] = dw[:, j]
+        x, v, w, particle_ids = pstate.x[e], pstate.v[e], pstate.w[e], pstate.id[e]
+        distributed = slabs.distributed(params)
+        if distributed:
+            _, right = comms.halo_exchange(F, params, width=1)
+            F = jnp.concatenate((F, right), axis=1)
+        gather = slabs.sample if distributed else interp.gather
+        nez = len(ez_on)
+        if initial:
+            sample = gather(F, x, params)
+        else:
+            if distributed:
+                h = dt / cfg["substeps"]
+                dw = jnp.zeros((x.shape[0], 1 + nez), dtype=x.dtype)
+                sample = gather(F, x, params)
+                for _ in range(cfg["substeps"]):
+                    v, dw = boris._kick_tracked(v, sample, nez, ens["qm"], h/2, dw,
+                                                project=ens["epar_project"])
+                    x = boris._drift(x, v, h)
+                    x, v, tracked, particle_ids = slabs.migrate((x, v, jnp.concatenate((w, dw), axis=1), particle_ids), params)
+                    w, dw = tracked[:, :NWORK], tracked[:, NWORK:]
+                    sample = gather(F, x, params)
+                    v, dw = boris._kick_tracked(v, sample, nez, ens["qm"], h/2, dw,
+                                                project=ens["epar_project"])
+            else:
+                x, v, dw, sample = boris.push_tracked(
+                    x, v, F, nez, ens["qm"], dt, params, substeps=cfg["substeps"],
+                    project=ens["epar_project"], return_sample=True)
+            for j, name in enumerate(("eperp",) + ez_on):
+                w = w.at[:, WORK_PIECES.index(name)].add(dw[:, j])
+        electric, magnetic = boris.effective_fields(sample, nez, ens["epar_project"])
         xs.append(x)
         vs.append(v)
-        ws.append(pstate.w[e] + jnp.stack(cols, axis=1))
-        bs.append(b)
-    pstate = ParticleState(x=jnp.stack(xs), v=jnp.stack(vs), w=jnp.stack(ws),
-                           rid=pstate.rid, last=jnp.stack(currents))
-    return pstate, moments(pstate, jnp.stack(bs))
+        ws.append(w)
+        ids.append(particle_ids)
+        es.append(electric)
+        bs.append(magnetic)
+    pstate = ParticleState(jnp.stack(xs), jnp.stack(vs), jnp.stack(ws),
+                           jnp.stack(ids), jnp.stack(currents))
+    magnetic = jnp.stack(bs)
+    result = pstate, moments(pstate, magnetic, params)
+    return (*result, jnp.stack(es), magnetic) if samples else result

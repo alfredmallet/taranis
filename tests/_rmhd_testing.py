@@ -298,14 +298,14 @@ def fit_order(hs, errs):
     return float(np.polyfit(np.log(hs), np.log(errs), 1)[0])
 
 
-def matching_particle_rows(initial_rid, final_rid):
-    """Return NumPy row indices for matching (rank, ID) pairs within each ensemble."""
+def matching_particle_rows(initial_ids, final_ids):
+    """Return NumPy row indices for matching global IDs within each ensemble."""
     import numpy as np
-    initial = np.asarray(initial_rid)
-    final = np.asarray(final_rid)
+    initial = np.asarray(initial_ids)
+    final = np.asarray(final_ids)
     ensembles = np.arange(initial.shape[0])[:, None]
-    initial_rows = ensembles, np.lexsort((initial[..., 1], initial[..., 0]))
-    final_rows = ensembles, np.lexsort((final[..., 1], final[..., 0]))
+    initial_rows = ensembles, np.argsort(initial, axis=1)
+    final_rows = ensembles, np.argsort(final, axis=1)
     np.testing.assert_array_equal(initial[initial_rows], final[final_rows],
                                   err_msg="The two particle states have different IDs")
     return initial_rows, final_rows

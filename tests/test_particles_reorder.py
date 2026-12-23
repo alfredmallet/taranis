@@ -63,7 +63,7 @@ def test_particles_reorder_at_each_ensemble_cadence():
     observed = []
     for _ in range(7):
         state, ps = advance((state, ps))
-        observed.append(np.asarray(ps.rid[..., 1]))
+        observed.append(np.asarray(ps.id))
     observed = np.stack(observed, axis=1)
 
     with checks() as c:
@@ -73,31 +73,29 @@ def test_particles_reorder_at_each_ensemble_cadence():
                     f"got {observed[e].tolist()}, expected {expected[e]}")
 
 
-def test_particle_snapshot_orders_by_rank_then_index():
-    """Persist rank/index order with positions, velocities and work attached to each ID."""
+def test_particle_snapshot_orders_by_id():
+    """Persist ID order with positions, velocities and work attached to each ID."""
     params = _params([_ensemble(1.0), _ensemble(2.0)], n=5)
     state = jr.initialize(_zero_fields, params)
     # The snapshot fixture uses raw key data for Orbax versions without typed-key support.
     state = state._replace(forcing_key=jax.random.key_data(state.forcing_key))
     ps = init_particles(params)
-    # Synthetic originating ranks share local indices, even in a single-process writer.
-    rid = jnp.array([[[1, 0], [0, 2], [1, 1], [0, 0], [0, 1]],
-                     [[0, 1], [1, 0], [0, 0], [1, 2], [1, 1]]], dtype=jnp.int64)
+    ids = jnp.array([[3, 2, 4, 0, 1], [1, 2, 0, 4, 3]], dtype=jnp.int64)
     w = jnp.arange(ps.w.size, dtype=ps.w.dtype).reshape(ps.w.shape)
-    ps = ps._replace(rid=rid, w=w, last=jnp.array([2, 3], dtype=ps.last.dtype))
+    ps = ps._replace(id=ids, w=w, last=jnp.array([2, 3], dtype=ps.last.dtype))
     order = np.array([[3, 4, 1, 0, 2], [2, 0, 1, 4, 3]])
-    ensemble = np.arange(rid.shape[0])[:, None]
+    ensemble = np.arange(ids.shape[0])[:, None]
     with snap_dir() as path, managed_manager(params, path) as manager:
         save_snapshot(0, state, manager, params, ps)
         manager.wait_until_finished()
         saved = load_particles(0, path, params)
 
     with checks() as c:
-        for name in ("rid", "x", "v", "w"):
+        for name in ("id", "x", "v", "w"):
             expected = np.asarray(getattr(ps, name))[ensemble, order]
-            c.check(f"snapshot {name} rows follow rank/index order",
+            c.check(f"snapshot {name} rows follow ID order",
                     np.array_equal(getattr(saved, name), expected),
-                    f"saved IDs = {np.asarray(saved.rid).tolist()}")
+                    f"saved IDs = {np.asarray(saved.id).tolist()}")
         c.check("snapshot preserves each ensemble's reorder counter",
                 np.array_equal(saved.last, ps.last))
 
@@ -120,10 +118,10 @@ def _trajectory(dt_reorder):
     for _ in range(NSTEPS):
         state, ps = advance((state, ps))
         # Match rows by ID independently of the production snapshot sorter.
-        order = np.argsort(np.asarray(ps.rid[0, :, 1]))
+        order = np.argsort(np.asarray(ps.id[0]))
         trajectory.append({name: np.asarray(getattr(ps, name))[0, order]
-                           for name in ("rid", "x", "v", "w")})
-    return trajectory, np.asarray(ps.rid)
+                           for name in ("id", "x", "v", "w")})
+    return trajectory, np.asarray(ps.id)
 
 
 def test_particle_trajectories_survive_reordering():
@@ -135,7 +133,7 @@ def test_particle_trajectories_survive_reordering():
         c.check("the reordered run changed the live particle row order",
                 not np.array_equal(live_ids, ref_live_ids))
         for step, (got, ref) in enumerate(zip(reordered, reference), start=1):
-            c.check(f"step {step}: identical particle IDs", np.array_equal(got["rid"], ref["rid"]))
+            c.check(f"step {step}: identical particle IDs", np.array_equal(got["id"], ref["id"]))
             for name in ("x", "v", "w"):
                 actual, expected = got[name], ref[name]
                 c.check(f"step {step}: per-particle {name} matches the unsorted run",
@@ -175,7 +173,7 @@ def test_morton_order_uses_periodic_grid_coordinates():
             for label, positions in cases:
                 initial = ps._replace(x=jnp.asarray(positions[None]), v=jnp.zeros_like(ps.v))
                 _, pushed = advance((state, initial))
-                ids = np.asarray(pushed.rid[0, :, 1])
+                ids = np.asarray(pushed.id[0])
                 c.check(f"{dims}D {label}: same Morton order as folded grid coordinates",
                         np.array_equal(ids, [1, 2, 0]), f"got {ids.tolist()}")
                 c.check(f"{dims}D {label}: positions stay unchanged by the permutation",
@@ -212,9 +210,9 @@ def test_particle_restart_preserves_reorder_schedule():
             for next_step, order in enumerate(next_orders, start=step + 1):
                 fluid, restored = advance((fluid, restored))
                 ref_fluid, reference = uninterrupted[next_step]
-                ids = np.asarray(restored.rid[0, :, 1])
+                ids = np.asarray(restored.id[0])
                 restored_order = np.argsort(ids)
-                ref_order = np.argsort(np.asarray(reference.rid[0, :, 1]))
+                ref_order = np.argsort(np.asarray(reference.id[0]))
                 c.check(f"restart {step}, step {next_step}: expected sort schedule",
                         np.array_equal(ids, order)
                         and np.array_equal(restored.last, reference.last),
@@ -223,7 +221,7 @@ def test_particle_restart_preserves_reorder_schedule():
                         float(fluid.t) == float(ref_fluid.t)
                         and all(np.array_equal(getattr(restored, field)[0, restored_order],
                                                getattr(reference, field)[0, ref_order])
-                                for field in ("rid", "x", "v", "w")))
+                                for field in ("id", "x", "v", "w")))
 
 
 def test_particle_reorder_at_irregular_step_times():
@@ -253,9 +251,9 @@ def test_particle_reorder_at_irregular_step_times():
     with checks() as c:
         for (t, expected_bin, morton_order, expected_order), end in zip(cases, next_times):
             x_by_id = jnp.asarray(np.argsort(morton_order) + 1.0)
-            x = jnp.zeros_like(ps.x).at[:, :, 0].set(x_by_id[ps.rid[..., 1]])
+            x = jnp.zeros_like(ps.x).at[:, :, 0].set(x_by_id[ps.id])
             ps = push(ps._replace(x=x), jnp.float64(t), jnp.float64(end - t))
-            ids = np.asarray(ps.rid[0, :, 1])
+            ids = np.asarray(ps.id[0])
             c.check(f"push at t={t:.17g}: bin and row order",
                     np.array_equal(ps.last, [expected_bin]) and np.array_equal(ids, expected_order),
                     f"got bin {np.asarray(ps.last).tolist()} and IDs {ids.tolist()}")
@@ -279,11 +277,11 @@ def test_morton_3d_octants_ties_and_single_particle():
     sort = jax.jit(lambda particles: Morton_Z_order_particle_state_3d(
         particles, 1, *lengths))
     sorted_ps = sort(ps)
-    single = ps._replace(x=ps.x[:, :1], v=ps.v[:, :1], w=ps.w[:, :1], rid=ps.rid[:, :1])
+    single = ps._replace(x=ps.x[:, :1], v=ps.v[:, :1], w=ps.w[:, :1], id=ps.id[:, :1])
     sorted_single = sort(single)
 
     with checks() as c:
-        for field in ("rid", "x", "v", "w"):
+        for field in ("id", "x", "v", "w"):
             got, original = np.asarray(getattr(sorted_ps, field)), np.asarray(getattr(ps, field))
             c.check(f"{field}: full permutation with stable ties in the selected ensemble",
                     np.array_equal(got[1], original[1, expected]))
@@ -296,7 +294,7 @@ def test_morton_3d_octants_ties_and_single_particle():
 
 if __name__ == "__main__":
     test_particles_reorder_at_each_ensemble_cadence()
-    test_particle_snapshot_orders_by_rank_then_index()
+    test_particle_snapshot_orders_by_id()
     test_particle_trajectories_survive_reordering()
     test_morton_order_uses_periodic_grid_coordinates()
     test_particle_restart_preserves_reorder_schedule()

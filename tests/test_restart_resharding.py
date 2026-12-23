@@ -1,11 +1,9 @@
 import os
 os.environ["TARANIS_PRECISION"] = "64"
-import jax
 import jax.numpy as jnp
 import taranis as jr
 import taranis.snapshot_io as sn
 import orbax.checkpoint as ocp
-from taranis.types import SimulationState
 
 # ---------------------------------------------------------------------------
 # Regression test for cross-rank snapshot-numbering desynchronization when
@@ -105,21 +103,12 @@ common_steps = params.comm.bcast(common_steps, root=0)
 
 # Check 2: every common snapshot holds the same simulation time on every rank.
 last = max(mngr.all_steps())
-ftype, ctype = sn.get_precision_types()
-nz_local = params.nz // params.size
-state_like = SimulationState(
-    # t is float64 at BOTH field precisions (PRECISION_PLAN.md A4), so a direct
-    # StandardRestore template must ask for sn.T_DTYPE, not ftype: orbax silently
-    # DOWNCASTS a stored float64 t into a float32 template slot -- no error, just a
-    # t that has quietly lost its low bits.
-    t=jax.ShapeDtypeStruct((), sn.T_DTYPE),
-    fields=jax.ShapeDtypeStruct((params.nfields, nz_local, params.nx, params.ny // 2 + 1), ctype),
-    forcing_state=jax.ShapeDtypeStruct((params.n_ou, 2, params.nx, params.ny // 2 + 1), ctype),
-    forcing_key=jax.ShapeDtypeStruct((), sn.get_key_dtype()),
-    forcing_scale=jax.ShapeDtypeStruct((params.n_ou,), ftype))
+# Read each local shard directly with the stored key representation and fp64 time.
+state_like = sn._state_template(params, params.nz // params.size,
+                                sharding=sn._local_sharding(), t_dtype=sn.T_DTYPE)
 t_match = True
 for step in common_steps:
-    own = mngr.restore(step, args=ocp.args.StandardRestore(state_like))
+    own = sn._restore_step(mngr.directory, step, state_like)
     ts_all = params.comm.allgather(float(own.t))
     step_match = (max(ts_all) - min(ts_all)) < 1e-12
     t_match &= step_match
